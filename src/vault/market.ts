@@ -1,0 +1,300 @@
+// Market reads for vault trading: pools (Cauldron + Guanaco), prices, routed
+// quotes, vault coins with confirmation counts. No keys here; shared by Minty
+// (quotes, limit-order watcher) and the signer (which re-reads everything
+// itself and never trusts what Minty sends it).
+//
+// Pool discovery points at pool SCRIPTS; the pool coins are always read from
+// Electrum at those scripts' addresses, so discovery can hide a pool but never
+// invent one (and every trade is VM-checked before it is sent):
+//   chipnet: Cauldron's indexer + VAULT_EXTRA_POOLS
+//            ("<category>:<ownerPkh>" = Cauldron V2,
+//             "<category>:<ownerPkh>:g<level>" = Guanaco, current script, fee level 0..6).
+//   mainnet: also every pool coin found on-chain (vendor/discovery.ts).
+// Orders are routed across all of them (vendor/router.ts): best single pool,
+// or a split when that pays for the extra transaction.
+import type { ElectrumNetworkProvider, Utxo } from 'cashscript';
+import { SteadyElectrumProvider } from './electrum.js';
+import { binToHex, hexToBin, sha256 } from '@bitauth/libauth';
+import { guanacoRedeemScript, poolLabel, poolLock, poolRedeemScript, spotPrice, type Pool } from './vendor/pools.js';
+import { bestRoute, type Route } from './vendor/router.js';
+import { cauldronPoolScripts, discoverPoolScripts, type PoolScriptRef } from './vendor/discovery.js';
+
+export const INDEXER = { chipnet: 'https://indexer-chipnet.riften.net/cauldron' } as const;
+/**
+ * Minty's platform fee in basis points (100 = 1%) of the BCH side of every
+ * trade: buys pay it out of the amount typed, sells out of the proceeds.
+ * The signer charges it (PLATFORM_FEE_BPS in .env.signer); the bot reads the
+ * same variable so its quotes match.
+ */
+export function platformFeeBps(env: NodeJS.ProcessEnv = process.env): bigint {
+  const v = env.PLATFORM_FEE_BPS ?? '100';
+  if (!/^\d{1,4}$/.test(v) || BigInt(v) > 500n) throw new Error('PLATFORM_FEE_BPS must be 0..500');
+  return BigInt(v);
+}
+/** BCH that reaches the pools when the user spends `amount` and the fee comes out of it. */
+export function afterFee(amount: bigint, bps: bigint): bigint {
+  return (amount * 10_000n) / (10_000n + bps);
+}
+
+/** Extra miner fee of one more pool in a (single, atomic) trade transaction. */
+export const LEG_COST = 300n;
+/** Estimated miner fee of one sell transaction (~1.6 kB at 1 sat/byte, plus LEG_COST per extra pool); quotes and the signer's plan use the same number. */
+export const SELL_FEE_EST = 1_600n;
+/** Generous miner-fee reserve for a vault + pool trade (~1.2 kB at 1 sat/byte). */
+export const TRADE_FEE_RESERVE = 2_000n;
+
+export interface ChainCoin extends Utxo {
+  /** Confirmations (0 = mempool). */
+  confirmations: number;
+}
+
+type Rpc = { performRequest(m: string, ...a: unknown[]): Promise<unknown> };
+
+function scripthash(lock: Uint8Array): string {
+  return binToHex(sha256.hash(lock).reverse());
+}
+
+export interface ExtraPool { category: string; ownerPkh: string; guanacoLevel?: number }
+
+export function parseExtraPools(spec: string | undefined): ExtraPool[] {
+  return (spec ?? '').split(',').map(s => s.trim()).filter(Boolean).map(s => {
+    const [category, ownerPkh, kind] = s.split(':').map(x => x.trim().toLowerCase());
+    if (!/^[0-9a-f]{64}$/.test(category ?? '') || !/^[0-9a-f]{40}$/.test(ownerPkh ?? '')) throw new Error(`bad VAULT_EXTRA_POOLS entry: ${s}`);
+    if (kind === undefined) return { category, ownerPkh };
+    const m = /^g([0-6])$/.exec(kind);
+    if (!m) throw new Error(`bad VAULT_EXTRA_POOLS kind "${kind}" (use g0..g6 for a Guanaco pool): ${s}`);
+    return { category, ownerPkh, guanacoLevel: Number(m[1]) };
+  });
+}
+
+function extraScript(e: ExtraPool): PoolScriptRef {
+  const owner = hexToBin(e.ownerPkh);
+  const redeemScript = e.guanacoLevel === undefined ? poolRedeemScript(owner) : guanacoRedeemScript(owner, e.guanacoLevel);
+  return { ownerPkh: owner, redeemScript, lockingBytecode: poolLock({ ownerPkh: owner, redeemScript, utxo: undefined as never }) };
+}
+
+export class Market {
+  readonly provider: ElectrumNetworkProvider;
+  private extra: ExtraPool[];
+  private network: 'chipnet' | 'mainnet';
+
+  constructor(opts: { network: 'chipnet'; electrumHost?: string; extraPools?: string; provider?: ElectrumNetworkProvider }) {
+    this.network = opts.network;
+    this.provider = opts.provider ?? new SteadyElectrumProvider(opts.network, opts.electrumHost);
+    this.extra = parseExtraPools(opts.extraPools);
+  }
+
+  private rpc(): Rpc { return this.provider as unknown as Rpc; }
+
+  // 0-conf overlay: outputs we just spent / created, so a trade fired right
+  // after another doesn't read a stale coin from Electrum (whose mempool view
+  // can lag by a moment) and get rejected as a double spend. Entries expire.
+  private spent = new Map<string, number>();
+  private created = new Map<string, { lock: string; coin: ChainCoin; at: number }>();
+  private static OVERLAY_MS = 10 * 60_000;
+  private static SETTLE_MS = 20_000;
+
+  /** Record a transaction we broadcast: inputs it spent, outputs it created (with their locking bytecode). */
+  noteBroadcast(txid: string, spentOutpoints: Array<{ txid: string; vout: number }>, outputs: Array<{ vout: number; lock: Uint8Array; satoshis: bigint; token?: Utxo['token'] }>) {
+    const now = Date.now();
+    for (const o of spentOutpoints) this.spent.set(`${o.txid}:${o.vout}`, now);
+    for (const o of outputs) {
+      this.created.set(`${txid}:${o.vout}`, { lock: binToHex(o.lock), at: now, coin: { txid, vout: o.vout, satoshis: o.satoshis, confirmations: 0, ...(o.token ? { token: o.token } : {}) } });
+    }
+  }
+
+  private prune() {
+    const cutoff = Date.now() - Market.OVERLAY_MS;
+    for (const [k, t] of this.spent) if (t < cutoff) this.spent.delete(k);
+    for (const [k, v] of this.created) if (v.at < cutoff) this.created.delete(k);
+  }
+
+  /** UTXOs at a locking bytecode, with token data and confirmations (0-conf overlay applied). */
+  async coinsAt(lock: Uint8Array): Promise<ChainCoin[]> {
+    const [list, tip] = await Promise.all([
+      this.rpc().performRequest('blockchain.scripthash.listunspent', scripthash(lock), 'include_tokens'),
+      this.provider.getBlockHeight(),
+    ]);
+    const chain: ChainCoin[] = (list as Array<{ tx_hash: string; tx_pos: number; value: number; height: number; token_data?: { category: string; amount: string; nft?: { capability: 'none' | 'mutable' | 'minting'; commitment: string } } }>)
+      .map(u => ({
+        txid: u.tx_hash, vout: u.tx_pos, satoshis: BigInt(u.value),
+        confirmations: u.height > 0 ? tip - u.height + 1 : 0,
+        ...(u.token_data ? { token: { category: u.token_data.category, amount: BigInt(u.token_data.amount), ...(u.token_data.nft ? { nft: u.token_data.nft } : {}) } } : {}),
+      }));
+    this.prune();
+    const lockHex = binToHex(lock);
+    const seen = new Set(chain.map(c => `${c.txid}:${c.vout}`));
+    const extra: ChainCoin[] = [];
+    for (const [key, e] of this.created) {
+      if (e.lock !== lockHex || seen.has(key)) continue;
+      // Missing from Electrum's list: either Electrum hasn't seen our tx yet (keep
+      // it), or it has and someone else already spent the coin (e.g. an outside
+      // trade on a pool): then building on it would be a double spend. Drop it.
+      // Only after a grace period: right after our own broadcast, Electrum can
+      // know the tx while its coin listing still lags (what this overlay is for).
+      if (Date.now() - e.at > Market.SETTLE_MS && await this.txKnown(e.coin.txid)) { this.created.delete(key); continue; }
+      extra.push(e.coin);
+    }
+    return [...chain, ...extra].filter(c => !this.spent.has(`${c.txid}:${c.vout}`));
+  }
+
+  private async txKnown(txid: string): Promise<boolean> {
+    try { await this.rpc().performRequest('blockchain.transaction.get', txid); return true; } catch { return false; }
+  }
+
+  /** Median time past of the last 11 blocks: the latest unix time a locktime can use and be accepted now. */
+  async medianTimePast(): Promise<number> {
+    const tip = await this.provider.getBlockHeight();
+    const times: number[] = [];
+    for (let h = tip - 10; h <= tip; h++) {
+      const hex = await this.rpc().performRequest('blockchain.block.header', h) as string;
+      times.push(Buffer.from(hex.slice(136, 144), 'hex').readUInt32LE(0));
+    }
+    times.sort((a, b) => a - b);
+    return times[5];
+  }
+
+  private scriptCache = new Map<string, { at: number; scripts: PoolScriptRef[] }>();
+
+  /** Pool scripts for a token (cached 5 min; the coins themselves are always read fresh). */
+  private async poolScripts(category: string): Promise<PoolScriptRef[]> {
+    const hit = this.scriptCache.get(category);
+    if (hit && Date.now() - hit.at < 5 * 60_000) return hit.scripts;
+    const found = this.network === 'mainnet' ? await discoverPoolScripts('mainnet', category) : await cauldronPoolScripts('chipnet', category);
+    const all = new Map<string, PoolScriptRef>();
+    for (const s of [...found, ...this.extra.filter(e => e.category === category).map(extraScript)]) all.set(binToHex(s.lockingBytecode), s);
+    const scripts = [...all.values()];
+    this.scriptCache.set(category, { at: Date.now(), scripts });
+    return scripts;
+  }
+
+  /** Every live pool coin for a token (Cauldron + Guanaco), read from the chain, deepest first. */
+  async pools(category: string): Promise<Pool[]> {
+    const scripts = await this.poolScripts(category);
+    const out: Pool[] = [];
+    for (let i = 0; i < scripts.length; i += 8) {
+      await Promise.all(scripts.slice(i, i + 8).map(async s => {
+        for (const c of await this.coinsAt(s.lockingBytecode)) {
+          if (c.token?.category !== category || c.token.nft) continue;
+          out.push({ ownerPkh: s.ownerPkh, redeemScript: s.redeemScript, utxo: { txid: c.txid, vout: c.vout, satoshis: c.satoshis, token: c.token } });
+        }
+      }));
+    }
+    return out.sort((a, b) => (b.utxo.satoshis > a.utxo.satoshis ? 1 : b.utxo.satoshis < a.utxo.satoshis ? -1 : 0));
+  }
+
+  /** The deepest live pool for a token (by BCH reserve). */
+  async bestPool(category: string): Promise<Pool | null> {
+    return (await this.pools(category))[0] ?? null;
+  }
+
+  /** Best route for an order across all pools: buy = BCH to spend, sell = tokens. */
+  async route(category: string, side: 'buy' | 'sell', size: bigint): Promise<Route | null> {
+    return bestRoute(await this.pools(category), side, size, { legCost: LEG_COST });
+  }
+
+  private infoCache = new Map<string, { at: number; info: TokenInfo | null }>();
+
+  /**
+   * Token facts from Cauldron's indexer (cached 60 s): name/symbol if the token
+   * publishes metadata, 24 h / 7 d change, pools and liquidity, listing age.
+   * Informational only: trades always re-read the pool from the chain.
+   */
+  async tokenInfo(category: string): Promise<TokenInfo | null> {
+    const hit = this.infoCache.get(category);
+    if (hit && Date.now() - hit.at < 60_000) return hit.info;
+    let info: TokenInfo | null = null;
+    try {
+      const [meta, pools] = await Promise.all([
+        fetch(`${INDEXER.chipnet}/tokens/list_cached_by_ids?ids=${category}`, { signal: AbortSignal.timeout(8_000) }).then(r => (r.ok ? r.json() : [])) as Promise<IndexerToken[]>,
+        fetch(`${INDEXER.chipnet}/pool/active?token=${category}`, { signal: AbortSignal.timeout(8_000) }).then(r => (r.ok ? r.json() : { active: [] })) as Promise<{ active?: Array<{ sats: number }> }>,
+      ]);
+      const m = meta.find(t => t.token_id === category);
+      const active = pools.active ?? [];
+      const hasName = m && m.display_name && m.display_name !== category;
+      info = {
+        name: hasName ? m!.display_name : null,
+        symbol: m?.display_symbol || null,
+        change24hPct: m ? m.change_24h_bp / 100 : null,
+        change7dPct: m ? m.change_7d_bp / 100 : null,
+        poolCount: active.length,
+        liquiditySats: BigInt(active.reduce((t, p) => t + p.sats, 0)),
+        listedAt: m?.first_pool_ts ? m.first_pool_ts * 1000 : null,
+      };
+    } catch {
+      info = null; // indexer down: the panel just shows less
+    }
+    this.infoCache.set(category, { at: Date.now(), info });
+    return info;
+  }
+
+  /** Spot price at the deepest pool, plus every pool (for routed quotes). */
+  async price(category: string): Promise<{ price: number; pool: Pool; pools: Pool[] } | null> {
+    const pools = await this.pools(category);
+    if (pools.length === 0) return null;
+    return { price: spotPrice(pools[0].utxo.satoshis, pools[0].utxo.token!.amount), pool: pools[0], pools };
+  }
+}
+
+interface IndexerToken {
+  token_id: string; display_name: string; display_symbol: string;
+  change_24h_bp: number; change_7d_bp: number; first_pool_ts: number;
+}
+
+export interface TokenInfo {
+  name: string | null;
+  symbol: string | null;
+  change24hPct: number | null;
+  change7dPct: number | null;
+  poolCount: number;
+  /** BCH side of all active Cauldron pools for the token (the token side is worth about the same). */
+  liquiditySats: bigint;
+  listedAt: number | null;
+}
+
+export interface Quote {
+  out: bigint;
+  /** Minty's fee in sats (already taken out of `out` for sells, out of the amount for buys). */
+  fee: bigint;
+  priceBefore: number;
+  priceAfter: number;
+  /** e.g. "Cauldron" or "Cauldron 62% + Guanaco 0.05% 38%". */
+  venue: string;
+  legs: number;
+}
+
+/** "Cauldron 62% + Guanaco 0.05% 38%" (pools of the same venue merged). */
+export function describeRoute(r: Route): string {
+  const total = r.legs.reduce((t, l) => t + l.cost, 0n);
+  const by = new Map<string, bigint>();
+  for (const l of r.legs) by.set(poolLabel(l.pool), (by.get(poolLabel(l.pool)) ?? 0n) + l.cost);
+  if (by.size === 1) return `${[...by.keys()][0]}${r.legs.length > 1 ? ` (${r.legs.length} pools)` : ''}`;
+  return [...by].sort((a, b) => (b[1] > a[1] ? 1 : -1)).map(([v, c]) => `${v} ${Math.round(Number((c * 100n) / (total || 1n)))}%`).join(' + ');
+}
+
+/**
+ * Key-free routed quote for display; the signer re-routes from fresh chain
+ * state. All pools fill in one atomic transaction. Sells subtract an estimated miner fee.
+ */
+export function quote(pools: Pool | Pool[], side: 'buy' | 'sell', amount: bigint, feeBps: bigint = platformFeeBps()): Quote {
+  const list = Array.isArray(pools) ? pools : [pools];
+  const size = side === 'buy' ? afterFee(amount, feeBps) : amount;
+  const r = bestRoute(list, side, size, { legCost: LEG_COST });
+  if (!r) throw new Error('no pool can fill this amount');
+  const before = r.legs.map(l => spotPrice(l.pool.utxo.satoshis, l.pool.utxo.token!.amount));
+  const after = r.legs.map(l => {
+    const ps = side === 'buy' ? l.pool.utxo.satoshis + l.amount : l.pool.utxo.satoshis - (l.out + l.protocolFee);
+    const pt = side === 'buy' ? l.pool.utxo.token!.amount - l.out : l.pool.utxo.token!.amount + l.amount;
+    return spotPrice(ps, pt);
+  });
+  // Same base as the builder: BCH into the pools (buy) / paid out by the pools (sell).
+  const base = side === 'buy' ? r.legs.reduce((t, l) => t + l.amount, 0n) : r.legs.reduce((t, l) => t + l.out + l.protocolFee, 0n);
+  const raw = (base * feeBps) / 10_000n;
+  const fee = raw >= 546n ? raw : 0n;
+  const out = side === 'buy' ? r.out : r.out - fee - SELL_FEE_EST;
+  return {
+    out, fee, venue: describeRoute(r), legs: r.legs.length,
+    priceBefore: side === 'buy' ? Math.min(...before) : Math.max(...before),
+    priceAfter: side === 'buy' ? Math.max(...after) : Math.min(...after),
+  };
+}

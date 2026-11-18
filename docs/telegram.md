@@ -1,0 +1,186 @@
+# Minty on Telegram (Phase 1: Q&A)
+
+Started 2026-11-13 on branch `feat/telegram`. Plan: `Minty on Telegram + Non-Custodial Vault — Plan.md`.
+Phase 2 (MintyVault, chat trading) lives in its own repo, `~/CASH-MINT/minty-vault`.
+
+## What it does
+
+People tag Minty in a Telegram group (or DM her) and get an answer from the same brain as on X:
+`data/character.md`, `aboutOwnFeatures`, `replyStyle`, `data/bch-context.md`, live stats.
+The X system prompt (`buildSystemPrompt()`) isn't reused because it is X-specific (280 chars,
+cashtag limits, example tweets); `src/ai/telegram-reply.ts` builds a Telegram one from the same parts.
+
+## Files
+
+| File | Role |
+| --- | --- |
+| `src/telegram/routing.ts` | Pure rules: what is a question / command / ignore, secret compare, rate limits |
+| `src/telegram/handler.ts` | One update → reply. Questions go to the LLM; commands are plain code |
+| `src/telegram/index.ts` | Config, bot identity (`getMe`), the `POST /telegram/webhook` handler |
+| `src/telegram/api.ts` | Bot API client (fetch). Errors never include the URL (it contains the token) |
+| `src/ai/telegram-reply.ts` | `generateTelegramReply()`, Haiku 5.5, no tools |
+| `src/db/index.ts` | `telegram_updates`, `telegram_messages`, `telegram_chats` |
+| `scripts/telegram-setup.ts` | Registers the webhook + command menu |
+| `src/telegram/__tests__/telegram.test.ts` | Routing + handler tests (no network, no DB) |
+
+## Rules it enforces
+
+- **Webhook auth:** every request must carry `X-Telegram-Bot-Api-Secret-Token` equal to
+  `TELEGRAM_WEBHOOK_SECRET` (constant-time compare), else 401. Body capped at 1 MB.
+  The request is acknowledged with 200 before the LLM runs; `update_id` dedupe covers Telegram retries.
+- **Identity:** users and chats keyed by numeric `from.id` / `chat.id`, never username.
+- **Groups:** answers only an @mention of the bot or a reply to one of her messages. Privacy mode
+  must be OFF in BotFather (`/setprivacy` → Disable; it can't be set via the API). With privacy ON,
+  Telegram delivers only /commands and replies to the bot, never plain @mentions (confirmed in the
+  2026-11-14 test: tagged messages produced no update at all). Everything that isn't a mention, a
+  reply to Minty or a command is dropped in `handleUpdate` before any DB write or LLM call.
+  After changing privacy mode, remove and re-add the bot to each group, or the old setting sticks.
+  Tagging Minty on someone else's message makes that message the question.
+- **Bare commands in groups:** only `/minty_on` and `/minty_off` work bare. Anything else (`/buy`,
+  `/start`, `/help`...) must be `/cmd@MintyBot` in a group, since trading and buy-alert bots use the
+  same names. The group command menu lists only `/minty_off`, `/minty_on`.
+- **Wallet commands** (`/deposit /balance /buy /sell /withdraw /tier /limits`): never reach the LLM.
+  Group → "DM me". DM → "not live yet". Phase 2 replaces the DM branch with real handlers.
+- **Admin controls:** `/minty_off` / `/minty_on`, group creator/admins only (checked via `getChatMember`).
+- **Rate limits** (counted as LLM calls attempted, from `telegram_messages`): 8/user/hour,
+  30/chat/hour, 150/chat/day, 2000/day overall, all env-overridable. Silent in groups, a short notice in DMs.
+- **Context:** last 15 messages Minty saw or sent in that chat (only mentions, replies to her and her own answers are stored).
+- **Formatting:** replies are sent as plain text (no `parse_mode`), so there is nothing to escape
+  and no silent send failures. `sanitizeOutput()` still strips URLs, Markdown and bot-command text.
+- **Prompt injection:** the model has no tools; its only output is text. System prompt is server-side.
+
+## Going live
+
+1. BotFather: create the bot, `/setprivacy` → Disable (needed for @mentions, see above), `/setjoingroups` as wanted.
+2. Railway env: `TELEGRAM_ENABLED=true`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`
+   (`openssl rand -hex 32`), optionally `DRY_RUN_TELEGRAM=true` first. `MINTY_PUBLIC_BASE_URL` must be set.
+3. `npx tsx scripts/telegram-setup.ts`, then `--info` to confirm `pending_update_count` and no `last_error_message`.
+4. Add the bot to one test group, tag it, check the logs.
+
+## Not built yet
+
+- Group admin settings for language / topics (plan table): only on/off exists.
+- Read-only tools (live stats lookups, token info): the knowledge base in the prompt covers Q&A for now.
+- Sharing the reply core with X: X replies still go through `generateReply()`; both read the same persona and
+  knowledge files, so content stays in sync, but the prompt-building code is separate.
+
+## bot (npm run bot) (testing without X)
+
+`npm run start` / `npm run dev` start every X loop too. To run only the Telegram bot:
+
+```bash
+npm run bot
+```
+
+- Starts only `GET /health` and `POST /telegram/webhook`. No poster, mentions, quotes, metrics, campaigns or chart loops; X credentials are never read.
+- `MINTY_DB_PATH` keeps test data out of the tracked `db/minty.db` (`db/telegram-test.db*` is gitignored).
+- Local test: expose the port with `cloudflared tunnel --url http://localhost:3000`, set `MINTY_PUBLIC_BASE_URL` to the tunnel URL, run `npm run telegram:setup`. Start with `DRY_RUN_TELEGRAM=true`.
+- On Railway, run the bot and the signer as two services from this repo (`npm run bot`, `npm run signer`); the Minty X service only hosts `/api/telegram/answer`.
+
+## Vault commands (chipnet test, 2026-11-14)
+
+DM only (groups get "DM me"). Plain code, never the LLM, and no private key anywhere in Minty:
+
+| Command | What it does |
+| --- | --- |
+| `/vault <bchtest:addr>` | Creates the user's MintyVault once (address permanent), stores params in `telegram_vaults`, sends `vault.json` (rescue file) |
+| `/vault` | Shows the vault and its withdrawal address |
+| `/deposit` | Vault address to send tBCH to |
+| `/balance` | Reads vault UTXOs (incl. unconfirmed) |
+| `/withdraw` → `/withdraw confirm` | Preview, then the keyless covenant sweep to the user's address |
+| `/limits`, `/tier` | The on-chain caps |
+| `/buy`, `/sell` | "Not built yet" (need the signer service) |
+
+- Code: `src/telegram/vault-commands.ts` (flow, testable), `src/vault/service.ts` (Electrum + contract), `src/vault/vendor/` (copied from `~/CASH-MINT/minty-vault` by `scripts/sync-vault.sh`; a test fails if the copies drift).
+- Env: `VAULT_ENABLED=true`, `VAULT_NETWORK=chipnet` (anything else is refused: draft, unaudited contract), `VAULT_TRADING_PUBKEY`, `VAULT_ALLOWLIST` (comma-separated categories), `VAULT_TIER` (default `top10`), optional `VAULT_ELECTRUM_HOST`.
+- One request per user at a time (a double-tapped `/withdraw confirm` can't race). Chain errors show a clean message; the real error is logged.
+
+## Trading + limit orders (chipnet test, 2026-11-17)
+
+Three processes, keys only in one:
+
+| Process | Holds | Does |
+| --- | --- | --- |
+| Telegram bot (`npm run bot`) | no key | quotes from the chain, `/confirm` flow, orders table, limit-order watcher, sends trade *intents* |
+| Signer (`npm run signer`, reads `.env.signer` only) | the vault trading key | localhost + shared secret; re-reads vault and pool from the chain, checks policy (its key owns the vault, allowlist root matches, token allowed, buy ≤ `SIGNER_MAX_BUY_SATS`, trades/vault/day), builds, signs, broadcasts, one trade at a time |
+| MintyVault covenant (on-chain) | the funds | proceeds back to the vault, BCH loss cap per trade, max sell %, 1-block cooldown per coin, allowlist |
+
+- DEX: Cauldron V2 and Guanaco pools (`src/vault/vendor/pools.ts`, from minty-vault). A trade's pools come first (inputs/outputs 0..k-1), then the wallet coin and the state NFT. Guanaco's protocol-fee outputs go at the end. Pools come from Cauldron's indexer plus `VAULT_EXTRA_POOLS` (`cat:ownerPkh` = Cauldron, `cat:ownerPkh:g<0-6>` = Guanaco fee level). On mainnet, every pool coin is also found on-chain via Chaingraph (`vendor/discovery.ts`). Pool coins are always read from Electrum; discovery can only point, not invent.
+- Routing (`vendor/router.ts`): every order is routed like an aggregator: the best single pool, or a split across up to 3 pools when that beats it by 0.3% after the extra tx fee. Quotes show the route ("Cauldron 72% + Guanaco 0.05% 27%"). With MintyVault v1.2, all pools of a trade fill in ONE atomic transaction (`[pools…, wallet, state, change, Guanaco fees]`). The signer re-plans from fresh chain reads, checks the slippage floor once, and sends one tx per wallet coin: a buy is always one tx, and a % sell is one tx per token coin held. A later coin's tx failing is reported as a partial fill.
+- Commands (DM): `/tokens`, `/price`, `/buy <tok> <tBCH>` → `/confirm`, `/sell <tok> <pct>%` → `/confirm`, `/limit buy|sell`, `/dip <tok> <tBCH each> 10,25,50`, `/tp <tok> <pct each>% 25,50,100`, `/stop <tok> <pct>% <drop>`, `/orders`, `/cancel <id|all>`. `/vault reset` (empty vault only) re-creates a vault with the current allowlist.
+- Orders (`telegram_orders`): buy triggers at price ≤ trigger; sell above = take profit, below = stop. Watcher every 20 s (`ORDER_WATCH_INTERVAL_MS`): one price read per token, one fill per user per tick, min-out = never worse than trigger ± slippage (2%; stops 10%). Cooldown/slippage/signer-offline keep the order open with a note; other refusals fail it and DM the user. Orders expire after 7 days, max 20 open.
+- Vault constraints users will feel: each coin holds one token (buying a second token needs a second deposited coin); a coin trades at most once per block; sells max 50% of a holding per trade (top10 tier); buys max ~0.0097 tBCH per trade (loss cap incl. fees).
+
+## Vault v1: instant trades (2026-11-17)
+
+New vaults are MintyVault v1 (see minty-vault `DESIGN.md`): no cooldown, trades chain at 0-conf, and an on-chain budget (top10: 5,000,000 sats lost + 100 trades per 24 h; placeholder) caps what the trading key could ever do. The signer creates them (`POST /new-vault`; it pays ~2,000 sats per vault from its operator wallet = the trading key's P2PKH address, printed at startup) and uses locktime = MTP - 1. `/limits` shows the budget left. Old v0 vaults keep working (balance, withdraw, cooldown trades); `/vault reset` when empty moves a user to v1. A 0-conf overlay in `Market` remembers the coins each trade spent/created for 10 minutes so back-to-back trades don't read stale coins from Electrum.
+
+## Button UI + Smart Wallets (2026-11-17)
+
+`src/telegram/ui.ts`: Unibot-style panels (inline buttons, edited in place, HTML so addresses copy on tap). DMs only; the UI sees commands, ForceReply answers and pasted tokens before the LLM does. User-facing name for a MintyVault is "Smart Wallet" (`WALLET_NOUN` in `src/vault/presets.ts`).
+
+- Home (`/start`, `/menu`): wallets + balances, Buy / Sell / Positions / Limit Orders / Wallets / Deposit / Withdraw / Settings.
+- Token panel (paste a 64-hex token id or a name): wallet picker, buy presets (0.001/0.005/0.01/0.05 + custom), Buy, Sell 25/50/100% + custom, Limit/TP/SL builder.
+- Many wallets per user (`telegram_wallets`, migrated from `telegram_vaults`; active wallet + slippage + saved withdrawal address in `telegram_user_settings`). New wallet: ⚡ Default (`DEFAULT_GUARDRAILS`: any token, 100% sells, 0.05/trade, 0.25 + 200 trades/day) or 🛠 Custom (buttons). The signer validates guardrails against `SIGNER_MAX_WINDOW_SATS` / `SIGNER_MAX_TRADES_PER_WINDOW`.
+- Orders carry `wallet_id`; the watcher trades from that wallet. Text commands with arguments (`/buy TEST 0.001`, `/withdraw confirm`) still work.
+- Webhook needs `allowed_updates: ['message', 'callback_query']` (re-run `scripts/telegram-setup.ts`).
+
+## Security review (2026-11-17)
+
+Full report: `~/CASH-MINT/minty-vault/SECURITY-AUDIT.md` (threat model, 15 findings, fixes, residual risks). Bot-side tests: `src/telegram/__tests__/security.test.ts` (IDOR + untrusted callback data on the real DB layer). Order triggers need 2 consecutive checks (anti stop-hunt, `confirmTicks`); > 15% price-impact buys need a second tap; button taps are rate-limited (15 / 10 s). Rescue files are self-contained (`minty-rescue-1`: params + redeem script + unlock recipe); `VAULT_OPERATOR_ADDRESS` (the signer's operator wallet) is written into them for `rescue --find`.
+
+## Only one wallet version (2026-11-17)
+
+v0 (per-coin cooldown) and v1 (no change coin) were removed during development; every Smart Wallet is MintyVault v1.1 (records carry `"contract": "MintyVault v1.1"`). Code: vendored `src/vault/vendor/wallet.ts` (+ `allowlist.ts`, `cauldron.ts`, `rescue.ts`), `src/vault/wallet-record.ts`. The old W1/W2 test wallets were withdrawn to their owner and archived first. Removed env: `VAULT_TRADING_PUBKEY`, `VAULT_TIER`, `VAULT_CONFS_PER_LOCK_BLOCK`. Wallet creation requires the signer.
+
+## Withdraw an amount (Smart Wallet v1.3)
+
+📤 Withdraw offers ✅ **Withdraw all** (keyless; works even if Minty is offline), plus 💸 **Some tBCH…** (an amount like `0.005`, or `50%` of the free BCH) and 🪙 **Some <token>…** (a token count, or a %). Partial withdrawals go through the signer's `POST /withdraw` (the covenant's `withdrawSome` needs the trading key). The covenant only lets the money go to the wallet's fixed withdrawal address or back into the wallet, so the endpoint can't be abused to move funds elsewhere.
+
+Limit-order watcher: a trading order fires after its trigger holds on 2 consecutive checks (anti stop-hunt). Once confirmed, it stays armed while the trigger holds. An order too big for the pool waits with the note "price impact too high at this size, waiting" and fills as soon as liquidity allows.
+
+## Minty platform fee (1%)
+
+The fee is `PLATFORM_FEE_BPS` (default 100 = 1%, max 500) of the BCH side of every trade, matching Trojan, BonkBot, Maestro, Unibot and BasedBot, which all charge ~1% per trade.
+- **Buys:** the fee comes out of the amount typed (0.02 → ~0.0198 into the pools + 0.0002 fee).
+- **Sells:** the fee comes out of the proceeds.
+
+It's paid as one more output of the same atomic trade transaction, to `SIGNER_FEE_ADDRESS` (default: the operator address), placed after the change slot and before any Guanaco fee outputs. Below dust (trades under ~0.000546 BCH) it is waived. It counts toward the wallet's per-trade cap and daily budget like any BCH leaving the wallet. The bot reads the same env var so quotes show it. The signer is the source of truth. Chipnet: buy `1d4e4087…`, sell `48639fe3…`.
+
+## Per-wallet trading keys + circuit breaker (signer)
+
+- **Per-wallet keys** (`src/signer/keys.ts`): each new wallet's trading key is `HMAC-SHA256(SIGNER_MASTER_SECRET, "minty-wallet-key/v1/" + stateCategory)`.
+  - The state category is the genesis seed coin's txid, so the key is known before the wallet exists, and nothing per wallet is stored.
+  - One leaked wallet key exposes that wallet only, and wallets no longer share a public key on-chain.
+  - Every wallet uses a derived key. `SIGNER_TRADING_WIF` is only the operator key that pays for wallet creation. Wallets on the old shared key are no longer supported (development: current version only).
+  - **Back up `SIGNER_MASTER_SECRET` offline.** Losing it freezes trading for those wallets; their funds stay withdrawable without any key.
+- **Circuit breaker** (`src/signer/breaker.ts`):
+  - **Limits:** a rolling hour of total BCH traded (`SIGNER_BREAKER_SATS_PER_HOUR`, default 20 BCH) and trades (`SIGNER_BREAKER_TRADES_PER_HOUR`, 600) across all wallets, plus BCH per wallet per hour. That last limit is the wallet's own daily budget (set by the user at creation), or `SIGNER_BREAKER_WALLET_SATS_PER_HOUR` (3 BCH) if that is higher, so the breaker never blocks what the user allowed.
+  - **Tripping overall:** going over the total pauses ALL trading, sends a Telegram alert (`SIGNER_ALERT_BOT_TOKEN` + `SIGNER_ALERT_CHAT_ID`), and saves the pause to `.signer-breaker.json`, so a restart does not unpause.
+  - **Tripping one wallet:** that wallet is held for the hour and an alert is sent.
+  - **During a pause:** withdrawals keep working.
+  - **Resume:** `curl -X POST -H "X-Admin-Secret: $SIGNER_ADMIN_SECRET" http://127.0.0.1:3100/admin/resume`. The admin secret is separate from the bot's secret.
+  - **Limit of the breaker:** it can't stop a raw stolen key used outside the signer. Only the wallets' on-chain caps cover that.
+- **Chipnet test 2026-11-18:**
+  - A new wallet got its own key and traded (`8b50756d…`), W3 kept its old key and traded (`1a8e4023…`), and a forged record was refused.
+  - The breaker held one wallet, then paused everything at the limit, and a partial withdrawal still worked while paused (`836e1bc6…`).
+  - The bot's secret could not resume, the pause survived a restart, and admin resume restored trading (`d3b93e84…`).
+
+## Stats (public page + per-wallet PnL)
+
+- **Source of truth:** the signer appends every wallet it creates, every trade and every partial withdrawal to `.signer-ledger.jsonl` (`SIGNER_LEDGER_FILE`), right after the broadcast. It's served read-only at `GET /ledger` with the bot's secret, so the bot can't inflate the numbers.
+- **Computation** (`src/stats/compute.ts`, pure, tested): wallets created/traded, trades, volume (all time + 24 h, the BCH side of each trade), most-traded tokens by volume, and PnL.
+  - PnL is per wallet per token at average cost, with network, DEX and Minty fees included.
+  - Open positions are valued at what selling them now would really return (a routed sell quote), not spot × tokens, which overstates big positions.
+  - Tokens withdrawn without a sale leave at cost, with no fake loss.
+- **Public page:** `GET /stats` (HTML) and `GET /stats.json` on the bot's web server (both runners), cached 60 s. Layout modeled on agoradex.app/stats:
+  - "Minty, by the numbers" hero with 24H/7D/30D/All toggles, and a KPI strip (volume + average trade, wallets trading + returning, trades buys/sells, new Smart Wallets) with % change vs the previous period;
+  - a daily bar chart (days since launch, 7 to 30) with Volume (buys/sells stacked), Trades, New wallets and, if enabled, Fees tabs;
+  - top tokens (volume, trades buys/sells, traders), "Where trades fill" (share of volume per DEX pool, from the router's per-venue split recorded by the signer), and a live feed of the latest trades (short wallet address, amount, time, explorer link);
+  - a methodology note and a live ticker (24 h volume, block height).
+
+  The page is self-contained (no external assets), works in light and dark mode and at phone width, and reloads every minute. Minty fee revenue appears only with `STATS_SHOW_REVENUE=true`. The live feed shows shortened wallet addresses, which are public on-chain anyway. Pointing `mintybot.cash` at the bot service gives `mintybot.cash/stats`. Minty fee revenue is computed but kept off the public page.
+- **PnL is private, in the bot only** (not on the public page or JSON):
+  - **📈 PnL** on the home menu (active wallet) or on any wallet's screen shows that wallet's total (realized + open), then per token: holding, cost, worth now, and realized.
+  - Owner-only: wallets are looked up by the requesting user, and a forged id falls back to the user's own wallet.
+- **History:** stats start from when the ledger was added (2026-11-18). Earlier chipnet test wallets and trades aren't in it.

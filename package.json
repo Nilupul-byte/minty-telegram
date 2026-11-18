@@ -1,0 +1,28 @@
+{
+  "name": "minty-telegram",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Minty's Telegram bot: non-custodial Smart Wallet trading (chipnet), limit orders, public stats. Q&A is answered by the Minty X agent's backend.",
+  "type": "module",
+  "scripts": {
+    "bot": "tsx src/bot.ts",
+    "signer": "tsx src/signer/server.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "sync-vault": "sh scripts/sync-vault.sh",
+    "telegram:setup": "tsx scripts/telegram-setup.ts"
+  },
+  "dependencies": {
+    "@bitauth/libauth": "3.1.0-next.8",
+    "better-sqlite3": "^11.0.0",
+    "cashscript": "0.12.1",
+    "dotenv": "^16.4.5"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.11",
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0",
+    "vitest": "^2.0.0"
+  }
+}

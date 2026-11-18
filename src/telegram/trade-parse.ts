@@ -1,0 +1,77 @@
+// Pure parsing/formatting for the trading commands (unit-tested).
+
+export const SATS_PER_BCH = 100_000_000n;
+
+/** "0.005" (tBCH), "0.005bch", "50000sats" -> sats. Null if invalid or not positive. */
+export function parseBchAmount(s: string | undefined): bigint | null {
+  if (!s) return null;
+  const t = s.trim().toLowerCase();
+  const sats = t.match(/^(\d{1,15})\s*(sats?|sat)$/);
+  if (sats) return BigInt(sats[1]) > 0n ? BigInt(sats[1]) : null;
+  const m = t.match(/^(\d{0,8})(?:\.(\d{1,8}))?\s*(t?bch)?$/);
+  if (!m || (!m[1] && !m[2])) return null;
+  const v = BigInt(m[1] || '0') * SATS_PER_BCH + BigInt((m[2] ?? '').padEnd(8, '0') || '0');
+  return v > 0n ? v : null;
+}
+
+/** "25%" or "25" -> 2500 bps. 0 < pct <= 100, up to 2 decimals. */
+export function parsePercent(s: string | undefined): bigint | null {
+  if (!s) return null;
+  const m = s.trim().match(/^(\d{1,3})(?:\.(\d{1,2}))?%?$/);
+  if (!m) return null;
+  const bps = BigInt(m[1]) * 100n + BigInt((m[2] ?? '').padEnd(2, '0') || '0');
+  return bps > 0n && bps <= 10000n ? bps : null;
+}
+
+export type Trigger = { price: number; label: string };
+
+/**
+ * "-10%" / "+25%" relative to the current price, or "@5.2" / "5.2" absolute
+ * (sats per token unit, same unit /price shows).
+ */
+export function parseTrigger(s: string | undefined, current: number): Trigger | null {
+  if (!s) return null;
+  const t = s.trim();
+  const rel = t.match(/^([+-])(\d{1,3}(?:\.\d{1,2})?)%$/);
+  if (rel) {
+    const pct = Number(rel[2]);
+    if (pct <= 0 || (rel[1] === '-' && pct >= 100) || pct > 1000) return null;
+    const price = current * (1 + (rel[1] === '+' ? pct : -pct) / 100);
+    return { price, label: `${rel[1]}${pct}%` };
+  }
+  const abs = t.match(/^@?(\d+(?:\.\d+)?)$/);
+  if (abs) {
+    const price = Number(abs[1]);
+    return price > 0 && Number.isFinite(price) ? { price, label: `@${fmtPrice(price)}` } : null;
+  }
+  return null;
+}
+
+/** "10,25,50" -> [10, 25, 50]: 1..8 distinct levels, each 0 < x < 1000. */
+export function parseLevels(s: string | undefined): number[] | null {
+  if (!s) return null;
+  const xs = s.split(',').map(x => x.trim().replace(/^[+-]/, '').replace(/%$/, '')).map(Number);
+  if (xs.length < 1 || xs.length > 8 || xs.some(x => !Number.isFinite(x) || x <= 0 || x >= 1000)) return null;
+  if (new Set(xs).size !== xs.length) return null;
+  return xs;
+}
+
+export function fmtPrice(p: number): string {
+  if (!Number.isFinite(p)) return '?';
+  return p >= 1 ? p.toPrecision(6).replace(/\.?0+$/, '') : p.toPrecision(4);
+}
+
+export function fmtBch(sats: bigint): string {
+  const neg = sats < 0n;
+  const a = neg ? -sats : sats;
+  const s = `${a / SATS_PER_BCH}.${(a % SATS_PER_BCH).toString().padStart(8, '0')}`.replace(/0+$/, '').replace(/\.$/, '');
+  return `${neg ? '-' : ''}${s} tBCH`;
+}
+
+export function fmtInt(n: bigint): string {
+  return n.toLocaleString('en-US');
+}
+
+export function shortCat(c: string): string {
+  return `${c.slice(0, 8)}…`;
+}

@@ -1,0 +1,339 @@
+// Button UI: flows driven through handleUiCallback / handleUiText / handleUiCommand
+// with in-memory wallets, a fake Telegram, fake chain and fake signer.
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { hexToBin } from '@bitauth/libauth';
+import { handleUiCallback, handleUiCommand, handleUiText, resetUiSessions, type UiDeps } from '../ui.js';
+import { quote } from '../../vault/market.js';
+import { allowlistRoot } from '../../vault/vendor/allowlist.js';
+import { paramsToJson, type WalletParams } from '../../vault/vendor/wallet.js';
+import { parseWallet, type Wallet } from '../../vault/wallet-record.js';
+import { DEFAULT_GUARDRAILS, type Guardrails } from '../../vault/presets.js';
+import type { TelegramOrderRow, TelegramUserSettings, TelegramWalletRow } from '../../db/index.js';
+import type { TgCallbackQuery, TgMessage } from '../types.js';
+import type { TradeRequest } from '../../signer/policy.js';
+import type { Pool } from '../../vault/vendor/pools.js';
+
+const TEST = '6e250a6e9eabb23216cfebbd93925f82871bfa6273c949f3e4a3d8c1e34c12a6';
+const ADDR = 'bchtest:qr5kkjhgwxn3vgemy2wt8hvqup76qckycsqqnj562x';
+const USER = 7;
+
+function v1(g: Guardrails, seed: string): Wallet {
+  const p: WalletParams = {
+    withdrawLockingBytecode: hexToBin('76a914' + '00'.repeat(20) + '88ac'), stateCategory: seed.repeat(32),
+    tradingKey: hexToBin('02' + '11'.repeat(32)), allowlistRoot: allowlistRoot([TEST]), maxWithdrawFee: 2000n,
+    allowAnyToken: g.allowAnyToken, maxTradeLossSats: g.maxTradeLossSats, maxSellBps: g.maxSellBps,
+    maxLossPerWindowSats: g.maxLossPerWindowSats, maxTradesPerWindow: g.maxTradesPerWindow, windowSeconds: g.windowSeconds,
+  };
+  return parseWallet(paramsToJson(p));
+}
+
+function world() {
+  const wallets: TelegramWalletRow[] = [];
+  let settings: TelegramUserSettings = { user_id: USER, active_wallet_id: null, slippage_bps: 200, sell_slippage_bps: 200, withdraw_address: null };
+  const orders: TelegramOrderRow[] = [];
+  const sent: Array<{ html: string; keyboard?: unknown; forceReply?: unknown }> = [];
+  const edits: Array<{ html: string; keyboard?: Array<Array<{ text: string; callback_data?: string }>> }> = [];
+  const answers: Array<string | undefined> = [];
+  const docs: string[] = [];
+  const removed: number[] = [];
+  let mid = 100;
+  const pool: Pool = { ownerPkh: new Uint8Array(20), utxo: { txid: '00'.repeat(32), vout: 0, satoshis: 5_000_000n, token: { category: TEST, amount: 1_000_000n } } };
+  const created: Guardrails[] = [];
+  const trades: TradeRequest[] = [];
+  const balances = new Map<string, { sats: bigint; tokens: Array<{ category: string; amount: bigint; nft: boolean }> }>();
+  const signer = {
+    trade: vi.fn(async (req: TradeRequest) => {
+      trades.push(req);
+      return { ok: true as const, txid: 'ab'.repeat(32), side: req.side, category: req.category, tokens: '1000', sats: '100000', minerFee: '1400', vaultSatsDelta: '-1', priceBefore: 5, priceAfter: 5.1, budgetSpent: '101400', budgetTrades: '1' };
+    }),
+  };
+  const withdrawAll = vi.fn(async () => ['cd'.repeat(32)]);
+  const d: UiDeps = {
+    network: 'chipnet',
+    io: {
+      send: async (_c, html, o) => { sent.push({ html, ...o }); return { message_id: ++mid }; },
+      edit: async (_c, _m, html, o) => { edits.push({ html, keyboard: o?.keyboard as never }); },
+      answer: async (_id, text) => { answers.push(text); },
+      sendDocument: async (_c, name) => { docs.push(name); },
+      remove: async (_c, id) => { removed.push(id); },
+    },
+    wallets: {
+      list: () => wallets.filter(w => !w.archived),
+      get: (_u, id) => wallets.find(w => w.id === id && !w.archived) ?? null,
+      active: () => wallets.find(w => w.id === settings.active_wallet_id) ?? wallets[0] ?? null,
+      add: r => {
+        const w = { ...r, id: wallets.length + 1, label: `W${wallets.length + 1}`, archived: 0, created_at: 'now' };
+        wallets.push(w);
+        settings = { ...settings, active_wallet_id: w.id, withdraw_address: r.withdraw_address };
+        return w;
+      },
+      archive: (_u, id) => { const w = wallets.find(x => x.id === id); if (w) w.archived = 1; },
+      settings: () => settings,
+      updateSettings: (_u, p) => { settings = { ...settings, ...p }; },
+    },
+    vault: {
+      parse: j => parseWallet(j),
+      toJson: v => v.json,
+      address: v => `bchtest:p${v.params.stateCategory.slice(0, 10)}`,
+      parseAddress: s => (s.startsWith('bchtest:q') ? { ok: true, lockingBytecode: new Uint8Array(25) } : s.startsWith('bitcoincash:') ? { ok: false, reason: 'mainnet' } : { ok: false, reason: 'invalid' }),
+      balance: async v => { const b = balances.get(v.params.stateCategory) ?? { sats: 1_000_000n, tokens: [] }; return { utxoCount: 1, ...b }; },
+      budget: async () => ({ sats: 20_000_000n, trades: 199n, resetsAt: null }),
+      withdrawAll,
+      create: async (_lb, g) => { created.push(g); return v1(g, String.fromCharCode(97 + created.length).repeat(2)); },
+    },
+    trade: {
+      tokens: { list: [{ category: TEST, name: 'TEST' }] },
+      price: async c => (c === TEST ? { price: 5, pool } : null),
+      quote,
+      vaultCoins: async v => {
+        const b = balances.get(v.params.stateCategory);
+        return (b?.tokens ?? []).map(t => ({ txid: '11'.repeat(32), vout: 0, satoshis: 10_000n, confirmations: 0, token: { category: t.category, amount: t.amount } }));
+      },
+      signer,
+      orders: {
+        create: o => { orders.push({ ...o, id: orders.length + 1, status: 'open', note: null, txid: null, created_at: '', updated_at: '' }); return orders.length; },
+        list: (_u, st) => orders.filter(o => st === 'all' || o.status === st),
+        cancel: (_u, id) => { let n = 0; for (const o of orders) if (o.status === 'open' && (id === null || o.id === id)) { o.status = 'cancelled'; n++; } return n; },
+      },
+    },
+  };
+  return { d, wallets, orders, sent, edits, answers, docs, removed, created, trades, signer, withdrawAll, balances, settings: () => settings };
+}
+
+const dm = { id: USER, type: 'private' as const };
+const from = { id: USER, is_bot: false, first_name: 'Alex' };
+let qid = 0;
+const tap = (d: UiDeps, data: string, chat: TgMessage['chat'] = dm) =>
+  handleUiCallback(d, { id: String(++qid), from, data, message: { message_id: 50, chat, date: 0 } } as TgCallbackQuery);
+const say = (d: UiDeps, text: string) => handleUiText(d, { message_id: 60, from, chat: dm, date: 0, text });
+const cmd = (d: UiDeps, c: string, args = '') => handleUiCommand(d, { message_id: 61, from, chat: dm, date: 0, text: `/${c} ${args}` }, c, args);
+const buttons = (e: { keyboard?: Array<Array<{ text: string; callback_data?: string }>> } | undefined) => (e?.keyboard ?? []).flat().map(b => b.text);
+
+beforeEach(() => resetUiSessions());
+
+describe('home and wallet creation', () => {
+  it('/start with no wallet offers to create one', async () => {
+    const w = world();
+    await cmd(w.d, 'start');
+    expect(w.sent[0].html).toContain('Smart Wallet');
+    expect(JSON.stringify(w.sent[0].keyboard)).toContain('w:n');
+  });
+
+  it('⚡ Default: choose, enter address, wallet created with default guardrails + rescue file', async () => {
+    const w = world();
+    await tap(w.d, 'w:n');
+    expect(buttons(w.edits.at(-1))).toEqual(['⚡ Default', '🛠 Custom', '✖ Cancel']);
+    await tap(w.d, 'w:nd');
+    await tap(w.d, 'w:e');
+    expect(w.sent.at(-1)?.forceReply).toBeTruthy();
+    expect(await say(w.d, 'bitcoincash:qqq')).toBe(true);
+    expect(w.sent.at(-2)?.html).toContain('mainnet');
+    await say(w.d, ADDR);
+    expect(w.created).toEqual([DEFAULT_GUARDRAILS]);
+    expect(w.wallets.map(x => [x.label, x.preset, x.withdraw_address])).toEqual([['W1', 'default', ADDR]]);
+    expect(w.docs).toEqual(['W1-rescue.json']);
+  });
+
+  it('🛠 Custom: buttons set each guardrail, an invalid combo blocks Continue, saved address reused', async () => {
+    const w = world();
+    w.d.wallets.updateSettings(USER, { withdraw_address: ADDR });
+    await tap(w.d, 'w:nc');
+    await tap(w.d, 'w:c:d:0'); // daily 0.05
+    await tap(w.d, 'w:c:p:2'); // per trade 0.1 > daily
+    expect(w.edits.at(-1)?.html).toContain('cannot exceed the daily budget');
+    expect(buttons(w.edits.at(-1))).toContain('⚠️ Fix the guardrails first');
+    await tap(w.d, 'w:c:p:0'); // per trade 0.01
+    await tap(w.d, 'w:c:t:1'); // any token
+    await tap(w.d, 'w:c:s:2'); // sell 100%
+    await tap(w.d, 'w:c:n:0'); // 20 trades
+    await tap(w.d, 'w:cc');
+    expect(w.edits.at(-1)?.html).toContain(ADDR);
+    await tap(w.d, 'w:u');
+    expect(w.created[0]).toMatchObject({ maxLossPerWindowSats: 5_000_000n, maxTradeLossSats: 1_000_000n, allowAnyToken: true, maxSellBps: 10_000n, maxTradesPerWindow: 20n });
+    expect(w.wallets[0].preset).toBe('custom');
+  });
+});
+
+describe('token dashboard', () => {
+  async function withWallet() {
+    const w = world();
+    w.d.wallets.updateSettings(USER, { withdraw_address: ADDR });
+    await tap(w.d, 'w:nd');
+    await tap(w.d, 'w:u');
+    return w;
+  }
+  const kb = (m: { keyboard?: unknown } | undefined) => (m?.keyboard ?? []) as Array<Array<{ text: string; callback_data?: string; style?: string }>>;
+
+  it('pasting a token opens the dashboard: card + green one-tap buys + colored nav', async () => {
+    const w = await withWallet();
+    expect(await say(w.d, TEST)).toBe(true);
+    const panel = w.sent.at(-1)!;
+    expect(panel.html).toContain('<b>Pool Info</b>');
+    expect(panel.html).toContain('<b>Token Info</b>');
+    expect(panel.html).toContain('Tax: B <b>0%</b> | S <b>0%</b> | T <b>0%</b>');
+    const rows = kb(panel);
+    expect(rows[0].map(b => [b.text, b.style])).toEqual([['🟢 0.001', 'success'], ['🟢 0.005', 'success'], ['🟢 0.01', 'success'], ['🟢 X', 'success']]);
+    expect(rows.at(-1)!.map(b => [b.text, b.style])).toEqual([['⬅️', 'primary'], ['🔄', 'primary'], ['🗑', 'danger']]);
+    expect(rows.flat().some(b => b.text.startsWith('🔴'))).toBe(false); // nothing held, no sell row
+  });
+
+  it('a low-impact buy goes through on one tap', async () => {
+    const w = await withWallet();
+    await say(w.d, TEST);
+    await tap(w.d, 't:q:0'); // 0.001 into a 0.05 pool: ~4% impact
+    expect(w.trades[0]).toMatchObject({ side: 'buy', amount: '100000' });
+  });
+
+  it('one tap buys (high impact needs a second tap): the right amount, buy slippage, then a fresh dashboard', async () => {
+    const w = await withWallet();
+    await say(w.d, TEST);
+    await tap(w.d, 't:q:2'); // 0.01 into a 0.05 pool: ~44% impact
+    expect(w.trades).toHaveLength(0);
+    expect(w.answers.at(-1)).toMatch(/moves the price .*Tap again/);
+    await tap(w.d, 't:q:2');
+    const req = w.trades[0];
+    expect(req).toMatchObject({ side: 'buy', category: TEST, amount: '1000000' });
+    const q = quote({ ownerPkh: new Uint8Array(20), utxo: { txid: '00'.repeat(32), vout: 0, satoshis: 5_000_000n, token: { category: TEST, amount: 1_000_000n } } }, 'buy', 1_000_000n);
+    expect(BigInt(req.minOut)).toBe((q.out * 9_800n) / 10_000n);
+    expect(w.removed).toContain(50); // the old dashboard
+    const i = w.sent.findIndex(m => m.html.includes('Bought'));
+    expect(i).toBeGreaterThan(-1);
+    expect(w.sent[i + 1].html).toContain('<b>Pool Info</b>');
+  });
+
+  it('a holding shows the red sell row; Sell 50% uses the separate sell slippage', async () => {
+    const w = await withWallet();
+    const st = (JSON.parse(w.wallets[0].params_json) as { stateCategory: string }).stateCategory;
+    w.balances.set(st, { sats: 900_000n, tokens: [{ category: TEST, amount: 20_000n, nft: false }] });
+    await say(w.d, 'TEST');
+    const sellRow = kb(w.sent.at(-1)).find(r => r[0].text.startsWith('🔴'))!;
+    expect(sellRow.map(b => b.style)).toEqual(['danger', 'danger', 'danger', 'danger']);
+    await tap(w.d, 't:ss'); // sell slippage 2% -> 5%
+    expect(w.settings().sell_slippage_bps).toBe(500);
+    expect(w.settings().slippage_bps).toBe(200);
+    await tap(w.d, 't:s:5000');
+    const req = w.trades[0];
+    expect(req).toMatchObject({ side: 'sell', amount: '5000', amountKind: 'bps' });
+    const q = quote({ ownerPkh: new Uint8Array(20), utxo: { txid: '00'.repeat(32), vout: 0, satoshis: 5_000_000n, token: { category: TEST, amount: 1_000_000n } } }, 'sell', 10_000n);
+    expect(BigInt(req.minOut)).toBe((q.out * 9_500n) / 10_000n);
+  });
+
+  it('slippage buttons cycle 1 → 2 → 5 → 10 → 1%', async () => {
+    const w = await withWallet();
+    await say(w.d, TEST);
+    for (const want of [500, 1000, 100, 200]) { await tap(w.d, 't:bs'); expect(w.settings().slippage_bps).toBe(want); }
+  });
+
+  it('🟢 X: typed amount buys right away', async () => {
+    const w = await withWallet();
+    await say(w.d, TEST);
+    await tap(w.d, 't:x');
+    expect(w.sent.at(-1)?.forceReply).toBeTruthy();
+    await say(w.d, '0.002');
+    expect(w.trades[0]).toMatchObject({ side: 'buy', amount: '200000' });
+  });
+
+  it('refuses a buy over the wallet per-trade cap without calling the signer', async () => {
+    const w = await withWallet();
+    await say(w.d, TEST);
+    await tap(w.d, 't:x');
+    await say(w.d, '0.6'); // Default cap: 0.5 BCH per trade
+    expect(w.signer.trade).not.toHaveBeenCalled();
+    expect(w.sent.some(m => m.html.includes('max per trade'))).toBe(true);
+  });
+
+  it('💼 W ⇄ switches which wallet trades', async () => {
+    const w = await withWallet();
+    await tap(w.d, 'w:nd');
+    await tap(w.d, 'w:u'); // W2, now active
+    await say(w.d, TEST);
+    expect(kb(w.sent.at(-1)).flat().map(b => b.text)).toContain('💼 W2 ⇄');
+    await tap(w.d, 't:wc');
+    expect(w.answers.at(-1)).toBe('Trading from W1');
+    await tap(w.d, 't:q:0');
+    expect((w.trades[0].vault as { stateCategory: string }).stateCategory).toBe(JSON.parse(w.wallets[0].params_json).stateCategory);
+  });
+
+  it('the card shows market, pool and token info from the indexer', async () => {
+    const w = await withWallet();
+    w.d.trade.tokenInfo = async () => ({ name: 'Test Token', symbol: 'TST', change24hPct: 3.1, change7dPct: -12.6, poolCount: 2, liquiditySats: 5_000_000n, listedAt: Date.now() - 9 * 86_400_000 });
+    await say(w.d, TEST);
+    const html = w.sent.at(-1)!.html;
+    expect(html).toContain('<b>TST</b> | Test Token / <b>tBCH</b>');
+    expect(html).toContain('24h <b>+3.1%</b> | 7d <b>-12.6%</b>');
+    expect(html).toContain('Liq: <b>0.1 tBCH</b> | 2 pools');
+    expect(html).toContain('Listed: <b>9d ago</b>');
+    expect(html).toContain('Metadata: <b>BCMR</b> ✅');
+  });
+
+  it('warns about missing metadata and thin liquidity; an unindexed pool uses the chain', async () => {
+    const w = await withWallet();
+    w.d.trade.tokenInfo = async () => ({ name: null, symbol: null, change24hPct: null, change7dPct: null, poolCount: 0, liquiditySats: 0n, listedAt: null });
+    await say(w.d, TEST);
+    let html = w.sent.at(-1)!.html;
+    expect(html).toContain('Liq: <b>0.1 tBCH</b> | on-chain');
+    expect(html).toContain('check the id');
+    expect(html).not.toContain('24h');
+    w.d.trade.tokenInfo = async () => ({ name: null, symbol: null, change24hPct: 0, change7dPct: 0, poolCount: 1, liquiditySats: 100_000n, listedAt: null });
+    await tap(w.d, 't:r');
+    html = w.edits.at(-1)!.html;
+    expect(html).toContain('Thin liquidity');
+  });
+
+  it('limit builder: take profit +50%, sell 50%, tied to the wallet; cancel from Orders', async () => {
+    const w = await withWallet();
+    await say(w.d, TEST);
+    await tap(w.d, 'l');
+    await tap(w.d, 'l:k:tp');
+    await tap(w.d, 'l:g:1');
+    await tap(w.d, 'l:s:5000');
+    await tap(w.d, 'l:c');
+    expect(w.orders[0]).toMatchObject({ side: 'sell', direction: 'above', kind: 'tp', amount: '5000', wallet_id: 1 });
+    expect(w.orders[0].trigger_price).toBeCloseTo(7.5);
+    await tap(w.d, 'o:c:1');
+    expect(w.orders[0].status).toBe('cancelled');
+  });
+
+  it('🔔 Alert: +25% creates a notify-only order (direction above, amount 0)', async () => {
+    const w = await withWallet();
+    await say(w.d, TEST);
+    await tap(w.d, 'l:k:alert');
+    expect(w.edits.at(-1)!.html).toContain('No trade');
+    await tap(w.d, 'l:g:2');
+    await tap(w.d, 'l:c');
+    expect(w.orders[0]).toMatchObject({ kind: 'alert', direction: 'above', amount: '0' });
+    expect(w.answers.at(-1)).toContain('Alert #1');
+  });
+
+  it('🗑 deletes the dashboard message', async () => {
+    const w = await withWallet();
+    await say(w.d, TEST);
+    await tap(w.d, 'del');
+    expect(w.removed).toContain(50);
+  });
+
+  it('withdraw: preview then one tap sends everything home', async () => {
+    const w = await withWallet();
+    await tap(w.d, 'x');
+    expect(w.edits.at(-1)?.html).toContain(ADDR);
+    await tap(w.d, 'x:go');
+    expect(w.withdrawAll).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('what the UI leaves alone', () => {
+  it('buttons pressed in a group do nothing', async () => {
+    const w = world();
+    await tap(w.d, 'h', { id: -5, type: 'group' });
+    expect(w.edits).toHaveLength(0);
+  });
+  it('a normal question in a DM goes to Minty, not the UI', async () => {
+    const w = world();
+    expect(await say(w.d, 'what is cashtokens?')).toBe(false);
+  });
+  it('text commands with arguments keep their text flow', async () => {
+    const w = world();
+    expect(await cmd(w.d, 'buy', 'TEST 0.001')).toBe(false);
+    expect(await cmd(w.d, 'withdraw', 'confirm')).toBe(false);
+  });
+});

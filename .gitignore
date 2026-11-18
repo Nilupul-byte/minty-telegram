@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.env
+.env.signer
+db/*.db
+db/*.db-wal
+db/*.db-shm
+.signer-breaker.json
+.signer-ledger.jsonl
+*.log
+.DS_Store
