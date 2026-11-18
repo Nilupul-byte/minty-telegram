@@ -127,7 +127,7 @@ New vaults are MintyVault v1 (see minty-vault `DESIGN.md`): no cooldown, trades 
 
 ## Security review (2026-11-17)
 
-Full report: `~/CASH-MINT/minty-vault/SECURITY-AUDIT.md` (threat model, 15 findings, fixes, residual risks). Bot-side tests: `src/telegram/__tests__/security.test.ts` (IDOR + untrusted callback data on the real DB layer). Order triggers need 2 consecutive checks (anti stop-hunt, `confirmTicks`); > 15% price-impact buys need a second tap; button taps are rate-limited (15 / 10 s). Rescue files are self-contained (`minty-rescue-1`: params + redeem script + unlock recipe); `VAULT_OPERATOR_ADDRESS` (the signer's operator wallet) is written into them for `rescue --find`.
+Full report: minty-vault `docs/INTERNAL-REVIEW.md` (threat model, 15 findings, fixes, residual risks). Bot-side tests: `src/telegram/__tests__/security.test.ts` (IDOR + untrusted callback data on the real DB layer). Order triggers need 2 consecutive checks (anti stop-hunt, `confirmTicks`); > 15% price-impact buys need a second tap; button taps are rate-limited (15 / 10 s). Rescue files are self-contained (`minty-rescue-1`: params + redeem script + unlock recipe); `VAULT_OPERATOR_ADDRESS` (the signer's operator wallet) is written into them for `rescue --find`.
 
 ## Only one wallet version (2026-11-17)
 
