@@ -9,3 +9,4 @@ db/*.db-shm
 .signer-ledger.jsonl
 *.log
 .DS_Store
+NOTES.md
