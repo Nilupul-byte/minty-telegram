@@ -326,6 +326,18 @@ describe('% sells over several coins (bot quote == signer plan)', () => {
     expect(sellSizes([10n, 30n, 20n], 10_000n)).toEqual([10n, 30n, 20n]); // 100% sells every coin
     expect(sellSizes([100n, 100n], 5_000n, 4_000n)).toEqual([40n, 40n]); // vault cap 40% per coin: 100 -> 40 + 40 (rest left)
     expect(sellSizes([], 5_000n)).toEqual([]);
+    // 2026-11-20 chipnet case: 46.12% of [.., 79,023, 143,153] = 143,166 -> 143,153 + a 13-token sliver on a 2nd coin.
+    // The sliver (<1% of the order) is dropped: one tx, 13 tokens less, no extra ~1,600-sat miner fee.
+    const w4 = [30_698n, 5_205n, 5_204n, 35_788n, 5_204n, 79_023n, 6_147n, 143_153n]; // W4's real TEST coins
+    expect(sellSizes(w4, 4_612n).filter(x => x > 0n)).toEqual([143_153n]);
+    // A real second leg (>=1% of the order) is kept, and a 100% sell always takes every coin.
+    expect(sellSizes([100_000n, 50_000n], 8_000n)).toEqual([100_000n, 20_000n]);
+    expect(sellSizes([100_000n, 5n], 10_000n)).toEqual([100_000n, 5n]);
+    // Many small coins, each under 1% of the order: still sold (only a final remainder <1% may be skipped).
+    const many = [50_000n, ...Array.from({ length: 60 }, () => 900n)];
+    const total = many.reduce((a, b) => a + b, 0n);
+    const sold = sellSizes(many, 9_900n).reduce((a, b) => a + b, 0n);
+    expect(sold * 100n >= ((total * 9_900n) / 10_000n) * 99n).toBe(true); // >= 99% of what was asked
   });
 
   it('a small sell across 4 coins passes the signer floor (regression: 2026-11-19 Railway test)', () => {

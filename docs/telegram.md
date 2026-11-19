@@ -154,9 +154,13 @@ Each user picks how prices and values are shown: BCH (default, sats per token), 
 - Chipnet: fiat uses the **mainnet** BCH rate and every screen that shows it adds a footer saying so (test coins have no real value).
 - Shown on: home, buy picker, token panel (price, liquidity, holding), positions, PnL total, wallets, wallet detail, limit/TP/SL screen, ⏰ orders list, trade results, order confirmations. Text commands (`/orders`, `/limit`, ...) and order notices stay in sats.
 
+## Routing: up to 10 pools per trade
+
+Buys and sells are routed across up to 10 pools (Cauldron + every Guanaco version) in one atomic transaction (`MAX_POOLS_PER_TRADE` in minty-vault, vendored). A pool is only added when the better price beats its extra miner fee (~200-280 bytes each, charged as 300 sats), so small orders stay in one pool. Mainnet study (2026-11-20, minty-vault `docs/history/design-log.md`): vs the old 3-pool cap, +~1-3% at 1 BCH and +5-14% at 5 BCH on tokens with fragmented liquidity. Chipnet: 0.05 tBCH buy through 7 pools in one tx `ed36a501…`, sold back through 7 pools `e1a12b98…`.
+
 ## Selling a % (wallets with several coins of a token)
 
-Every buy leaves its tokens in a new coin, so a wallet often holds one token in several coins, and one transaction can trade only one wallet coin. A % sell is `bps` of ALL coins of the token, filled from the largest coin first (`sellSizes` in `src/vault/market.ts`), so most sells are one transaction; a 100% sell uses every coin (one tx each). Each coin stays within the wallet's on-chain per-trade cap (`maxSellBps` of that coin).
+Every buy leaves its tokens in a new coin, so a wallet often holds one token in several coins, and one transaction can trade only one wallet coin. A % sell is `bps` of ALL coins of the token, filled from the largest coin first (`sellSizes` in `src/vault/market.ts`), so most sells are one transaction; a 100% sell uses every coin (one tx each). If finishing the order would need one more coin for under 1% of it, that sliver is skipped (one more tx costs ~1,600 sats of miner fee): the user sells up to 1% less. 100% sells always take every coin. Each coin stays within the wallet's on-chain per-trade cap (`maxSellBps` of that coin).
 
 The signer plans the order with `planOrder` (simulated pool states, Minty's fee and a ~1,600-sat miner fee per tx) and refuses it if the plan is under the request's `minOut`. Every bot sell quote (`/sell`, the sell buttons, limit/stop/take-profit orders) uses `sellQuote`, which runs that same plan, so the slippage floor is always one the signer can meet. A sell too small to cover the network fee is refused in the bot. (Before 2026-11-19 the bot charged one miner fee while the signer charged one per coin, so small sells failed with "price moved".)
 

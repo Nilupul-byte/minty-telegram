@@ -306,6 +306,8 @@ export function quote(pools: Pool | Pool[], side: 'buy' | 'sell', amount: bigint
  * `bps` of ALL coins; it is filled from the largest coin first (fewest
  * transactions: one tx per coin used, each with its own miner fee), and each
  * coin stays within the vault's per-trade cap (`maxSellBps` of that coin).
+ * A remainder under 1% of the order that would need one more coin is dropped
+ * (one more tx costs more than it returns), except for 100% sells.
  * Returns one size per coin, aligned with `coinAmounts` (0 = coin not used).
  */
 export function sellSizes(coinAmounts: bigint[], bps: bigint, maxSellBps: bigint = 10_000n): bigint[] {
@@ -313,12 +315,20 @@ export function sellSizes(coinAmounts: bigint[], bps: bigint, maxSellBps: bigint
   let left = (total * bps) / 10_000n;
   const sizes = coinAmounts.map(() => 0n);
   const order = coinAmounts.map((a, i) => ({ a, i })).sort((x, y) => (y.a > x.a ? 1 : y.a < x.a ? -1 : x.i - y.i));
+  const target = left;
+  let used = 0;
   for (const { a, i } of order) {
     if (left <= 0n) break;
     const cap = maxSellBps >= 10_000n ? a : (a * maxSellBps) / 10_000n;
     const take = left < cap ? left : cap;
+    // Everything still unsold is a sliver (under 1% of the order): another coin
+    // would be a whole extra tx (~1,600 sats of miner fee), so sell that much
+    // less instead. Judged on the whole remainder, never per coin, so at most 1%
+    // of the order is ever skipped. A 100% sell takes everything.
+    if (used > 0 && bps < 10_000n && left * 100n < target) break;
     sizes[i] = take;
     left -= take;
+    used++;
   }
   return sizes;
 }
