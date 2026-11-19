@@ -83,9 +83,10 @@ function makeDeps(over: Partial<TradeDeps> = {}) {
     vaultCoins: async () => [{ txid: '11'.repeat(32), vout: 0, satoshis: 800_000n, confirmations: 3, token: { category: TEST, amount: 10_000n } }],
     signer,
     orders: {
-      create: o => { orders.push({ ...o, id: ++id, status: 'open', note: null, txid: null, created_at: '', updated_at: '' }); return id; },
+      // Same numbering as the DB: per user, never reused.
+      create: o => { const num = orders.filter(x => x.user_id === o.user_id).length + 1; orders.push({ ...o, id: ++id, num, status: 'open', note: null, txid: null, created_at: '', updated_at: '' }); return num; },
       list: (u, st) => orders.filter(o => o.user_id === u && (st === 'all' || o.status === st)),
-      cancel: (u, i) => { let n = 0; for (const o of orders) if (o.user_id === u && o.status === 'open' && (i === null || o.id === i)) { o.status = 'cancelled'; n++; } return n; },
+      cancel: (u, i) => { let n = 0; for (const o of orders) if (o.user_id === u && o.status === 'open' && (i === null || o.num === i)) { o.status = 'cancelled'; n++; } return n; },
     },
     ...over,
   };

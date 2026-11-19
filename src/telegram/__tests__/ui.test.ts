@@ -29,7 +29,7 @@ function v1(g: Guardrails, seed: string): Wallet {
 
 function world() {
   const wallets: TelegramWalletRow[] = [];
-  let settings: TelegramUserSettings = { user_id: USER, active_wallet_id: null, slippage_bps: 200, sell_slippage_bps: 200, withdraw_address: null };
+  let settings: TelegramUserSettings = { user_id: USER, active_wallet_id: null, slippage_bps: 200, sell_slippage_bps: 200, withdraw_address: null, currency: 'BCH' };
   const orders: TelegramOrderRow[] = [];
   const sent: Array<{ html: string; keyboard?: unknown; forceReply?: unknown }> = [];
   const edits: Array<{ html: string; keyboard?: Array<Array<{ text: string; callback_data?: string }>> }> = [];
@@ -91,9 +91,9 @@ function world() {
       },
       signer,
       orders: {
-        create: o => { orders.push({ ...o, id: orders.length + 1, status: 'open', note: null, txid: null, created_at: '', updated_at: '' }); return orders.length; },
+        create: o => { const num = orders.filter(x => x.user_id === o.user_id).length + 1; orders.push({ ...o, id: orders.length + 1, num, status: 'open', note: null, txid: null, created_at: '', updated_at: '' }); return num; },
         list: (_u, st) => orders.filter(o => st === 'all' || o.status === st),
-        cancel: (_u, id) => { let n = 0; for (const o of orders) if (o.status === 'open' && (id === null || o.id === id)) { o.status = 'cancelled'; n++; } return n; },
+        cancel: (_u, num) => { let n = 0; for (const o of orders) if (o.status === 'open' && (num === null || o.num === num)) { o.status = 'cancelled'; n++; } return n; },
       },
     },
   };
@@ -175,6 +175,29 @@ describe('token dashboard', () => {
     expect(rows[0].map(b => [b.text, b.style])).toEqual([['🟢 0.001', 'success'], ['🟢 0.005', 'success'], ['🟢 0.01', 'success'], ['🟢 X', 'success']]);
     expect(rows.at(-1)!.map(b => [b.text, b.style])).toEqual([['⬅️', 'primary'], ['🔄', 'primary'], ['🗑', 'danger']]);
     expect(rows.flat().some(b => b.text.startsWith('🔴'))).toBe(false); // nothing held, no sell row
+  });
+
+  it('💱 display currency: Settings picks it, screens show fiat with a mainnet-rate note, orders stay in sats', async () => {
+    const w = await withWallet();
+    w.d.fiat = { rate: async c => (c === 'USD' ? 200 : c === 'ARS' ? 300_000 : null) };
+    await cmd(w.d, 'settings');
+    const picker = kb(w.sent.at(-1)).flat().map(b => b.callback_data);
+    expect(picker).toEqual(expect.arrayContaining(['g:c:BCH', 'g:c:USD', 'g:c:EUR', 'g:c:ARS', 'g:c:VES']));
+    await tap(w.d, 'g:c:XYZ'); // not a listed currency: ignored
+    expect(w.settings().currency).toBe('BCH');
+    await tap(w.d, 'g:c:USD');
+    expect(w.settings().currency).toBe('USD');
+    expect(w.edits.at(-1)!.html).toContain('Show prices in: <b>USD</b>');
+    await say(w.d, TEST);
+    const panel = w.sent.at(-1)!.html;
+    // Pool price 5 sats/token at $200/BCH = $0.00001, sats kept alongside.
+    expect(panel).toContain('Price: <b>$0.00001 (5 sats)</b>');
+    expect(panel).toContain('USD at the mainnet BCH rate (1 BCH = $200.00). Test coins have no real value.');
+    // A rate outage falls back to BCH and says so, never shows a wrong number.
+    await tap(w.d, 'g:c:EUR');
+    await say(w.d, TEST);
+    expect(w.sent.at(-1)!.html).toContain('Price: <b>5 sats</b>');
+    expect(w.sent.at(-1)!.html).toContain('EUR rate unavailable right now, showing BCH.');
   });
 
   it('a low-impact buy goes through on one tap', async () => {

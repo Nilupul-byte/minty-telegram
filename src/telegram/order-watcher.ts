@@ -20,6 +20,8 @@ export function resetArmed() { armed.clear(); }
 
 const RETRYABLE = new Set(['slippage', 'signer_unreachable', 'broadcast_failed', 'no_pool', 'daily_limit', 'budget', 'locktime', 'stale_coin', 'no_state', 'paused', 'wallet_rate']);
 
+const tokenName = (d: Pick<WatcherDeps, 'tokens'>, c: string) => d.tokens.list.find(t => t.category === c)?.name ?? c.slice(0, 8);
+
 export interface WatcherDeps extends Pick<TradeDeps, 'tokens' | 'price' | 'quote' | 'vaultCoins' | 'signer'> {
   open(): TelegramOrderRow[];
   update(id: number, patch: { status?: TelegramOrderRow['status']; note?: string | null; txid?: string | null }): void;
@@ -67,7 +69,7 @@ export async function runOrderTick(d: WatcherDeps): Promise<{ checked: number; f
     if (o.kind === 'alert') {
       armed.delete(o.id);
       d.update(o.id, { status: 'filled', note: null });
-      await d.notify(o.chat_id, `🔔 Alert #${o.id} hit: ${d.tokens.list.find(t => t.category === o.category)?.name ?? o.category.slice(0, 8)} is now ${p.price.toPrecision(5)} sats/token (target ${o.direction === 'below' ? '<=' : '>='} ${o.trigger_price.toPrecision(5)}).`).catch(() => undefined);
+      await d.notify(o.chat_id, `🔔 Alert #${o.num} hit: ${d.tokens.list.find(t => t.category === o.category)?.name ?? o.category.slice(0, 8)} is now ${p.price.toPrecision(5)} sats/token (target ${o.direction === 'below' ? '<=' : '>='} ${o.trigger_price.toPrecision(5)}).`).catch(() => undefined);
       continue;
     }
 
@@ -83,7 +85,7 @@ export async function runOrderTick(d: WatcherDeps): Promise<{ checked: number; f
     if ('skip' in plan) {
       if (plan.skip === 'no tokens to sell') {
         d.update(o.id, { status: 'failed', note: plan.skip });
-        await d.notify(o.chat_id, `Order #${o.id} triggered but your vault holds none of that token, so it was closed.`).catch(() => undefined);
+        await d.notify(o.chat_id, `Order #${o.num} (${o.kind} ${tokenName(d, o.category)}) triggered but your vault holds none of that token, so it was closed.`).catch(() => undefined);
       } else if (o.note !== plan.skip) d.update(o.id, { note: plan.skip });
       continue;
     }
@@ -94,7 +96,7 @@ export async function runOrderTick(d: WatcherDeps): Promise<{ checked: number; f
       armed.delete(o.id);
       filled++;
       d.update(o.id, { status: 'filled', note: null, txid: r.txid });
-      await d.notify(o.chat_id, `Order #${o.id} filled (${o.kind}). ${tradeDoneText(d.tokens, r)}`).catch(() => undefined);
+      await d.notify(o.chat_id, `Order #${o.num} filled (${o.kind} ${tokenName(d, o.category)}). ${tradeDoneText(d.tokens, r)}`).catch(() => undefined);
       // Prices moved: re-read next time this token comes up.
       prices.delete(o.category);
     } else if (RETRYABLE.has(r.code)) {
@@ -105,7 +107,7 @@ export async function runOrderTick(d: WatcherDeps): Promise<{ checked: number; f
     } else {
       armed.delete(o.id);
       d.update(o.id, { status: 'failed', note: r.code });
-      await d.notify(o.chat_id, `Order #${o.id} could not run: ${explainFailure(r)}`).catch(() => undefined);
+      await d.notify(o.chat_id, `Order #${o.num} (${o.kind} ${tokenName(d, o.category)}) could not run: ${explainFailure(r)}`).catch(() => undefined);
     }
   }
   return { checked: orders.length, filled };

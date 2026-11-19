@@ -107,7 +107,7 @@ Three processes, keys only in one:
 
 - DEX: Cauldron V2 and Guanaco pools (`src/vault/vendor/pools.ts`, from minty-vault). A trade's pools come first (inputs/outputs 0..k-1), then the wallet coin and the state NFT. Guanaco's protocol-fee outputs go at the end. Pools come from Cauldron's indexer plus `VAULT_EXTRA_POOLS` (`cat:ownerPkh` = Cauldron, `cat:ownerPkh:g<0-6>` = Guanaco fee level). On mainnet, every pool coin is also found on-chain via Chaingraph (`vendor/discovery.ts`). Pool coins are always read from Electrum; discovery can only point, not invent.
 - Routing (`vendor/router.ts`): every order is routed like an aggregator: the best single pool, or a split across up to 3 pools when that beats it by 0.3% after the extra tx fee. Quotes show the route ("Cauldron 72% + Guanaco 0.05% 27%"). With MintyVault v1.2, all pools of a trade fill in ONE atomic transaction (`[pools…, wallet, state, change, Guanaco fees]`). The signer re-plans from fresh chain reads, checks the slippage floor once, and sends one tx per wallet coin: a buy is always one tx, and a % sell is one tx per token coin held. A later coin's tx failing is reported as a partial fill.
-- Commands (DM): `/tokens`, `/price`, `/buy <tok> <tBCH>` → `/confirm`, `/sell <tok> <pct>%` → `/confirm`, `/limit buy|sell`, `/dip <tok> <tBCH each> 10,25,50`, `/tp <tok> <pct each>% 25,50,100`, `/stop <tok> <pct>% <drop>`, `/orders`, `/cancel <id|all>`. `/vault reset` (empty vault only) re-creates a vault with the current allowlist.
+- Commands (DM): `/tokens`, `/price`, `/buy <tok> <tBCH>` → `/confirm`, `/sell <tok> <pct>%` → `/confirm`, `/limit buy|sell`, `/dip <tok> <tBCH each> 10,25,50`, `/tp <tok> <pct each>% 25,50,100`, `/stop <tok> <pct>% <drop>`, `/orders`, `/cancel <n|all>`. Orders are numbered per user (#1, #2, ...; `telegram_orders.num`), never reused or renumbered, so #n always means the same order of that user; `id` is internal only. Triggers are the pool price in sats per token (BCH, not USD). `/vault reset` (empty vault only) re-creates a vault with the current allowlist.
 - Orders (`telegram_orders`): buy triggers at price ≤ trigger; sell above = take profit, below = stop. Watcher every 20 s (`ORDER_WATCH_INTERVAL_MS`): one price read per token, one fill per user per tick, min-out = never worse than trigger ± slippage (2%; stops 10%). Cooldown/slippage/signer-offline keep the order open with a note; other refusals fail it and DM the user. Orders expire after 7 days, max 20 open.
 - Vault constraints users will feel: each coin holds one token (buying a second token needs a second deposited coin); a coin trades at most once per block; sells max 50% of a holding per trade (top10 tier); buys max ~0.0097 tBCH per trade (loss cap incl. fees).
 
@@ -146,6 +146,13 @@ The fee is `PLATFORM_FEE_BPS` (default 100 = 1%, max 500) of the BCH side of eve
 - **Sells:** the fee comes out of the proceeds.
 
 It's paid as one more output of the same atomic trade transaction, to `SIGNER_FEE_ADDRESS` (default: the operator address), placed after the change slot and before any Guanaco fee outputs. Below dust (trades under ~0.000546 BCH) it is waived. It counts toward the wallet's per-trade cap and daily budget like any BCH leaving the wallet. The bot reads the same env var so quotes show it. The signer is the source of truth. Chipnet: buy `1d4e4087…`, sell `48639fe3…`.
+
+## Display currency (Settings → 💱)
+
+Each user picks how prices and values are shown: BCH (default, sats per token), USD, EUR, ARS, BRL, PHP, VES, GBP, JPY or AUD (`telegram_user_settings.currency`, list in `src/telegram/fiat.ts`). It is **display only**: orders, triggers, quotes and the signer stay in BCH/sats, so a trigger never moves when BCH/fiat moves; fiat shows next to the sats (`$0.00002435 (11.9148 sats)`, `0.47 tBCH (≈ $96.79)`).
+- Rates: BitPay public rates (all ten, incl. VES), CoinGecko as fallback (no VES); cached 5 min, a last-good rate is kept up to 1 h, after that the screen falls back to BCH and says so. No user data is sent.
+- Chipnet: fiat uses the **mainnet** BCH rate and every screen that shows it adds a footer saying so (test coins have no real value).
+- Shown on: home, buy picker, token panel (price, liquidity, holding), positions, PnL total, wallets, wallet detail, limit/TP/SL screen, ⏰ orders list, trade results, order confirmations. Text commands (`/orders`, `/limit`, ...) and order notices stay in sats.
 
 ## Selling a % (wallets with several coins of a token)
 

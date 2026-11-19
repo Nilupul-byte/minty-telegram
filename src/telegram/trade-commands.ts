@@ -12,10 +12,11 @@
 //   /dip <token> <tBCH each> 10,25,50        buy ladder below the current price
 //   /tp <token> <pct each>% 25,50,100        take-profit ladder above
 //   /stop <token> <pct>% <drop>              stop loss, e.g. /stop TEST 50% 20
-//   /orders, /cancel <id|all>
+//   /orders, /cancel <n|all>       (n = the user's own order number, see db num)
 import type { Pool } from '../vault/vendor/pools.js';
 import type { Wallet } from '../vault/wallet-record.js';
 import { sellQuote, type ChainCoin, type TokenInfo } from '../vault/market.js';
+import type { Money } from './fiat.js';
 import type { SignerClient } from '../vault/signer-client.js';
 import type { TradeRequest, TradeResult } from '../signer/policy.js';
 import type { TelegramOrderRow } from '../db/index.js';
@@ -59,9 +60,10 @@ export interface TradeDeps {
   vaultCoins(v: UserVault): Promise<ChainCoin[]>;
   signer: SignerClient | null;
   orders: {
-    create(o: Omit<TelegramOrderRow, 'id' | 'status' | 'note' | 'txid' | 'created_at' | 'updated_at'>): number;
+    create(o: Omit<TelegramOrderRow, 'id' | 'num' | 'status' | 'note' | 'txid' | 'created_at' | 'updated_at'>): number;
     list(userId: number, status: TelegramOrderRow['status'] | 'all'): TelegramOrderRow[];
-    cancel(userId: number, id: number | null): number;
+    /** By the user's own order number (null = all open). */
+    cancel(userId: number, num: number | null): number;
   };
   now?: () => number;
 }
@@ -186,13 +188,13 @@ Send /confirm within 2 minutes to sell.`;
   if (ctx.command === 'orders') {
     const open = deps.orders.list(ctx.userId, 'open');
     if (open.length === 0) return 'No open orders. Try /limit, /dip, /tp or /stop.';
-    return `Open orders:\n${open.map(o => orderLine(book, o)).join('\n')}\n\nCancel with /cancel <id> or /cancel all`;
+    return `Open orders:\n${open.map(o => orderLine(book, o)).join('\n')}\n\nCancel with /cancel <number> or /cancel all`;
   }
 
   if (ctx.command === 'cancel') {
     if (a[0] === 'all') return `Cancelled ${deps.orders.cancel(ctx.userId, null)} order(s).`;
     const id = Number(a[0]);
-    if (!Number.isInteger(id) || id <= 0) return 'Usage: /cancel <order id> or /cancel all';
+    if (!Number.isInteger(id) || id <= 0) return 'Usage: /cancel <order number> or /cancel all';
     return deps.orders.cancel(ctx.userId, id) ? `Cancelled order #${id}.` : `No open order #${id}.`;
   }
 
@@ -216,14 +218,14 @@ Send /confirm within 2 minutes to sell.`;
       if (sats > params.maxTradeLossSats - 3_000n) return `That's over your vault's per-trade cap (${fmtBch(params.maxTradeLossSats - 3_000n)}).`;
       if (trig.price >= p.price) return `A limit buy triggers when the price drops to it. ${fmtPrice(trig.price)} isn't below the current ${fmtPrice(p.price)}; use /buy for now.`;
       const id = deps.orders.create({ ...base, side: 'buy', category: t.category, amount: sats.toString(), trigger_price: trig.price, direction: 'below', ref_price: p.price, slippage_bps: DEFAULT_SLIPPAGE_BPS, kind: 'limit' });
-      return `Order #${id}: buy ${fmtBch(sats)} of ${t.label} when the price is at or below ${fmtPrice(trig.price)} (now ${fmtPrice(p.price)}). Expires in ${ORDER_TTL_DAYS} days. /orders`;
+      return `Order #${id}: buy ${fmtBch(sats)} of ${t.label} when the price is at or below ${fmtPrice(trig.price)} sats (now ${fmtPrice(p.price)}). Expires in ${ORDER_TTL_DAYS} days. /orders`;
     }
     const bps = parsePercent(a[2]);
     if (!bps || bps > params.maxSellBps) return `Usage: /limit sell <token> <pct>% <trigger>, pct up to ${maxSellPct}%`;
     const dir = trig.price > p.price ? 'above' : 'below';
     const kind = dir === 'above' ? 'limit' : 'stop';
     const id = deps.orders.create({ ...base, side: 'sell', category: t.category, amount: bps.toString(), trigger_price: trig.price, direction: dir, ref_price: p.price, slippage_bps: dir === 'above' ? DEFAULT_SLIPPAGE_BPS : STOP_SLIPPAGE_BPS, kind });
-    return `Order #${id}: sell ${Number(bps) / 100}% of your ${t.label} when the price is ${dir === 'above' ? 'at or above' : 'at or below'} ${fmtPrice(trig.price)} (now ${fmtPrice(p.price)}). /orders`;
+    return `Order #${id}: sell ${Number(bps) / 100}% of your ${t.label} when the price is ${dir === 'above' ? 'at or above' : 'at or below'} ${fmtPrice(trig.price)} sats (now ${fmtPrice(p.price)}). /orders`;
   }
 
   if (ctx.command === 'dip' || ctx.command === 'tp') {
@@ -255,18 +257,20 @@ Send /confirm within 2 minutes to sell.`;
     if (!p) return `${t.label} has no pool right now (Cauldron or Guanaco).`;
     const trig = p.price * (1 - drop / 100);
     const id = deps.orders.create({ ...base, side: 'sell', category: t.category, amount: bps.toString(), trigger_price: trig, direction: 'below', ref_price: p.price, slippage_bps: STOP_SLIPPAGE_BPS, kind: 'stop' });
-    return `Order #${id}: stop loss, sell ${Number(bps) / 100}% of your ${t.label} if the price falls to ${fmtPrice(trig)} (-${drop}%, now ${fmtPrice(p.price)}). Fills with up to 10% slippage so it can still exit in a fast drop. /orders`;
+    return `Order #${id}: stop loss, sell ${Number(bps) / 100}% of your ${t.label} if the price falls to ${fmtPrice(trig)} sats (-${drop}%, now ${fmtPrice(p.price)}). Fills with up to 10% slippage so it can still exit in a fast drop. /orders`;
   }
 
   return 'Unknown trading command.';
 }
 
-export function orderLine(book: TokenBook, o: TelegramOrderRow): string {
+/** One order as text. `m` shows prices in the user's display currency (default: sats). */
+export function orderLine(book: TokenBook, o: TelegramOrderRow, m?: Pick<Money, 'px'>): string {
   const tok = label(book, o.category);
-  if (o.kind === 'alert') return `#${o.id} 🔔 alert: ${tok} ${o.direction === 'below' ? '<=' : '>='} ${fmtPrice(o.trigger_price)}`;
+  const px = (p: number) => (m ? m.px(p) : `${fmtPrice(p)} sats`);
+  if (o.kind === 'alert') return `#${o.num} 🔔 alert: ${tok} ${o.direction === 'below' ? '<=' : '>='} ${px(o.trigger_price)}`;
   const what = o.side === 'buy' ? `buy ${fmtBch(BigInt(o.amount))}` : `sell ${Number(o.amount) / 100}%`;
-  const cond = `${o.direction === 'below' ? '<=' : '>='} ${fmtPrice(o.trigger_price)}`;
-  return `#${o.id} ${o.kind}: ${what} ${tok} when ${cond}${o.note ? ` (${o.note})` : ''}`;
+  const cond = `${o.direction === 'below' ? '<=' : '>='} ${px(o.trigger_price)}`;
+  return `#${o.num} ${o.kind}: ${what} ${tok} when ${cond}${o.note ? ` (${o.note})` : ''}`;
 }
 
 // ---- Order execution (used by the watcher) ----

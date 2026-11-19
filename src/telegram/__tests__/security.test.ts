@@ -117,8 +117,23 @@ describe('IDOR: user B forging ids that belong to user A', () => {
     const id = db.createTelegramOrder({ user_id: A, chat_id: A, wallet_id: aWallet, side: 'buy', category: TEST, amount: '1000', trigger_price: 4, direction: 'below', ref_price: 5, slippage_bps: 200, kind: 'dip', expires_at: new Date(Date.now() + 86_400_000).toISOString() });
     await tap(B, `o:c:${id}`);
     await tap(B, 'o:ca');
-    expect(db.listTelegramOrders(A, 'open').map(o => o.id)).toContain(id);
+    expect(db.listTelegramOrders(A, 'open').map(o => o.num)).toContain(id);
     expect(db.cancelTelegramOrders(B, id)).toBe(0);
+  });
+
+  it('order numbers are per user, never reused, and #n only ever means the caller\'s own order', async () => {
+    const mk = (u: number) => db.createTelegramOrder({ user_id: u, chat_id: u, wallet_id: u === A ? aWallet : bWallet, side: 'buy', category: TEST, amount: '1000', trigger_price: 4, direction: 'below', ref_price: 5, slippage_bps: 200, kind: 'dip', expires_at: new Date(Date.now() + 86_400_000).toISOString() });
+    const a = [mk(A), mk(A)];
+    const b1 = mk(B);
+    expect(b1).toBe(1); // B's first order is #1, whatever A has
+    expect(a[1]).toBe(a[0] + 1);
+    // B cancels "#1": only B's own #1 goes, A's orders with any number stay open.
+    await tap(B, `o:c:${b1}`);
+    expect(db.listTelegramOrders(B, 'open')).toHaveLength(0);
+    expect(db.listTelegramOrders(A, 'open').map(o => o.num)).toEqual(expect.arrayContaining(a));
+    // Cancelling never frees a number: B's next order is #2, not #1 again.
+    expect(mk(B)).toBe(2);
+    expect(db.listTelegramOrders(A, 'all').every(o => Number.isInteger(o.num))).toBe(true);
   });
 
   it('the DB layer scopes every wallet read by user', () => {

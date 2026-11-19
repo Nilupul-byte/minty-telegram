@@ -21,6 +21,7 @@ import type { VaultBalance, AddressCheck } from '../vault/service.js';
 import type { TradeDeps } from './trade-commands.js';
 import { DEFAULT_SLIPPAGE_BPS, STOP_SLIPPAGE_BPS, ORDER_TTL_DAYS, MAX_OPEN_ORDERS, explainFailure, orderLine, tokenCoins } from './trade-commands.js';
 import { sellQuote } from '../vault/market.js';
+import { CURRENCIES, isCurrency, makeMoney, type CurrencyCode, type Money } from './fiat.js';
 import type { TradeRequest } from '../signer/policy.js';
 import { CUSTOM_CHOICES, DEFAULT_GUARDRAILS, WALLET_NOUN, validateGuardrails, type Guardrails } from '../vault/presets.js';
 import { fmtInt, fmtPrice, parseBchAmount, parsePercent, SATS_PER_BCH } from './trade-parse.js';
@@ -66,6 +67,8 @@ export interface UiDeps {
     rescueFile?(w: TelegramWalletRow, v: Wallet, genesisTxid?: string): string;
   };
   trade: TradeDeps;
+  /** Fiat per BCH for display (src/telegram/fiat.ts). Absent = BCH only. */
+  fiat?: { rate(code: CurrencyCode): Promise<number | null> };
   now?: () => number;
   /** Token dashboard auto-refresh period (ms). Off when unset (tests). */
   autoRefreshMs?: number;
@@ -190,6 +193,14 @@ const menuRow = (back?: { text: string; data: string }) => [...(back ? [btn(back
 
 // ---------- screens ----------
 
+/** This user's display currency for one screen (BCH when unset or no rate). */
+async function moneyFor(d: UiDeps, userId: number): Promise<Money> {
+  const raw = d.wallets.settings(userId).currency;
+  const code: CurrencyCode = isCurrency(raw) ? raw : 'BCH';
+  const rate = code === 'BCH' || !d.fiat ? null : await d.fiat.rate(code).catch(() => null);
+  return makeMoney(code, rate, { testnet: d.network !== 'mainnet' });
+}
+
 async function homeScreen(d: UiDeps, userId: number): Promise<Screen> {
   const wallets = d.wallets.list(userId);
   const active = d.wallets.active(userId);
@@ -199,14 +210,15 @@ async function homeScreen(d: UiDeps, userId: number): Promise<Screen> {
       keyboard: [[btn(`➕ Create ${WALLET_NOUN}`, 'w:n', 'success')]],
     };
   }
+  const m = await moneyFor(d, userId);
   const lines = await Promise.all(wallets.map(async w => {
     const v = walletVault(d, w);
     const b = await d.vault.balance(v).catch(() => null);
-    const bal = b ? `<b>${bchShort(b.sats)}</b> tBCH${b.tokens.length ? ` · ${b.tokens.length} token${b.tokens.length > 1 ? 's' : ''}` : ''}` : '<i>unavailable</i>';
+    const bal = b ? `<b>${bchShort(b.sats)}</b> tBCH${m.approx(b.sats)}${b.tokens.length ? ` · ${b.tokens.length} token${b.tokens.length > 1 ? 's' : ''}` : ''}` : '<i>unavailable</i>';
     return `💼 <b>${esc(w.label)}</b>${w.id === active?.id ? ' 🟢' : ''} ${bal}\n<code>${esc(d.vault.address(v))}</code>`;
   }));
   return {
-    html: `🍃 <b>Minty</b> · ${esc(d.network)} test\n\n${lines.join('\n\n')}\n\n🚀 Paste a token id (or a name like <b>TEST</b>) to open its trade dashboard.\n💬 Or just ask me anything about Bitcoin Cash.`,
+    html: `🍃 <b>Minty</b> · ${esc(d.network)} test\n\n${lines.join('\n\n')}\n\n🚀 Paste a token id (or a name like <b>TEST</b>) to open its trade dashboard.\n💬 Or just ask me anything about Bitcoin Cash.${m.note()}`,
     keyboard: [
       [btn('🟢 Buy', 'b', 'success'), btn('🔴 Sell', 's', 'danger')],
       [btn('📊 Positions', 'p'), btn('📈 PnL', 'n'), btn('⏰ Orders', 'o')],
@@ -216,13 +228,14 @@ async function homeScreen(d: UiDeps, userId: number): Promise<Screen> {
   };
 }
 
-async function buyPickScreen(d: UiDeps): Promise<Screen> {
+async function buyPickScreen(d: UiDeps, userId: number): Promise<Screen> {
   const list = d.trade.tokens.list;
+  const m = await moneyFor(d, userId);
   const prices = await Promise.all(list.map(t => d.trade.price(t.category).catch(() => null)));
   const kb: InlineKeyboard = [];
-  list.forEach((t, i) => { if (prices[i]) kb.push([btn(`${tokenLabel(d, t.category)} · ${fmtPrice(prices[i]!.price)}`, `t:o:${i}`)]); });
+  list.forEach((t, i) => { if (prices[i]) kb.push([btn(`${tokenLabel(d, t.category)} · ${m.pxShort(prices[i]!.price)}`, `t:o:${i}`)]); });
   kb.push(menuRow());
-  return { html: `🟢 <b>Buy</b>\n\nPick a token, or paste any token id with a Cauldron or Guanaco pool.`, keyboard: kb };
+  return { html: `🟢 <b>Buy</b>\n\nPick a token, or paste any token id with a Cauldron or Guanaco pool.${m.note()}`, keyboard: kb };
 }
 
 /** 📈 PnL for one wallet (the active one by default). Owner-only: the wallet is looked up by this user. */
@@ -238,6 +251,7 @@ async function pnlScreen(d: UiDeps, userId: number, walletId?: number): Promise<
   const p = d.vault.pnl ? await d.vault.pnl(d.vault.address(v)).catch(() => null) : null;
   if (!d.vault.pnl) return { html: '📈 <b>PnL</b>\n\nPnL tracking is not switched on.', keyboard: kb };
   if (!p || p.trades === 0) return { html: `📈 <b>PnL · ${esc(w.label)}</b>\n\nNo trades yet. Your profit and loss shows up here after your first trade.`, keyboard: kb };
+  const m = await moneyFor(d, userId);
   const sgn = (x: bigint) => `${x > 0n ? '+' : x < 0n ? '−' : ''}${bchShort(x < 0n ? -x : x)}`;
   const mark = (x: bigint) => (x > 0n ? '🟢' : x < 0n ? '🔴' : '⚪️');
   const total = p.realizedSats + p.unrealizedSats;
@@ -255,13 +269,13 @@ async function pnlScreen(d: UiDeps, userId: number, walletId?: number): Promise<
   const html = [
     `📈 <b>PnL · ${esc(w.label)}</b>`,
     '',
-    `${mark(total)} Total: <b>${sgn(total)} tBCH</b>`,
+    `${mark(total)} Total: <b>${sgn(total)} tBCH</b>${m.approx(total)}`,
     `Realized ${sgn(p.realizedSats)} · open ${sgn(p.unrealizedSats)} tBCH`,
     `${p.trades} trades · ${bchShort(p.volumeSats)} tBCH volume`,
     '',
     ...rows,
     '',
-    `<i>Average cost, after network, DEX and Minty fees. Open positions are valued at what selling them now would actually return (price impact included). Updated ${Math.max(0, Math.round(((d.now?.() ?? Date.now()) - p.at) / 1000))}s ago.</i>`,
+    `<i>Average cost, after network, DEX and Minty fees. Open positions are valued at what selling them now would actually return (price impact included). Updated ${Math.max(0, Math.round(((d.now?.() ?? Date.now()) - p.at) / 1000))}s ago.</i>${m.note()}`,
   ].join('\n');
   return { html, keyboard: kb };
 }
@@ -270,19 +284,19 @@ async function positionsScreen(d: UiDeps, userId: number, forSell = false): Prom
   const w = d.wallets.active(userId);
   if (!w) return homeScreen(d, userId);
   const v = walletVault(d, w);
-  const b = await d.vault.balance(v);
+  const [b, m] = await Promise.all([d.vault.balance(v), moneyFor(d, userId)]);
   const s = session(userId);
   s.positions = b.tokens.filter(t => !t.nft).map(t => t.category);
   const rows = await Promise.all(s.positions.map(async c => {
     const p = await d.trade.price(c).catch(() => null);
     const held = heldOf(b, c);
     const value = p ? BigInt(Math.floor(Number(held) * p.price)) : null;
-    return `• <b>${esc(tokenLabel(d, c))}</b>: ${fmtInt(held)}${value !== null ? ` ≈ ${bchShort(value)} tBCH` : ''}`;
+    return `• <b>${esc(tokenLabel(d, c))}</b>: ${fmtInt(held)}${value !== null ? ` ≈ ${bchShort(value)} tBCH${m.approx(value)}` : ''}`;
   }));
   const kb: InlineKeyboard = s.positions.map((c, i) => [btn(`${forSell ? '🔴 Sell ' : ''}${tokenLabel(d, c)}`, `p:${i}`)]);
   kb.push(menuRow());
   return {
-    html: `${forSell ? '🔴 <b>Sell</b>' : '📊 <b>Positions</b>'} · ${esc(w.label)}\n\nBCH: ${bchShort(b.sats)} tBCH\n${rows.length ? rows.join('\n') : 'No tokens yet.'}${forSell && rows.length ? '\n\nPick one to sell.' : ''}`,
+    html: `${forSell ? '🔴 <b>Sell</b>' : '📊 <b>Positions</b>'} · ${esc(w.label)}\n\nBCH: ${bchShort(b.sats)} tBCH${m.approx(b.sats)}\n${rows.length ? rows.join('\n') : 'No tokens yet.'}${forSell && rows.length ? '\n\nPick one to sell.' : ''}${m.note()}`,
     keyboard: kb,
   };
 }
@@ -297,6 +311,7 @@ async function tokenScreen(d: UiDeps, userId: number): Promise<Screen> {
   const name = info?.symbol || info?.name || tokenLabel(d, category);
   if (!p) return { html: `🪙 <b>${esc(name)}</b>\n<code>${category}</code>\n\nNo pool found for this token (Cauldron or Guanaco).`, keyboard: [navRow()] };
   const st = d.wallets.settings(userId);
+  const m = await moneyFor(d, userId);
   const pct = (x: number | null | undefined) => (x === null || x === undefined ? '?' : `${x > 0 ? '+' : ''}${x.toFixed(1)}%`);
   const indexed = !!info && info.poolCount > 0;
   const liquidity = (indexed ? info!.liquiditySats : p.pool.utxo.satoshis) * 2n;
@@ -307,8 +322,8 @@ async function tokenScreen(d: UiDeps, userId: number): Promise<Screen> {
   // Pool Info
   html += `\n\n<b>Pool Info</b>`;
   html += `\n🏦 DEX: <b>Cauldron V2</b> ✅`;
-  html += `\n💵 Price: <b>${fmtPrice(p.price)}</b> sats${info && (info.change24hPct !== null || info.change7dPct !== null) ? ` | 24h <b>${pct(info.change24hPct)}</b> | 7d <b>${pct(info.change7dPct)}</b>` : ''}`;
-  html += `\n💧 Liq: <b>${bchShort(liquidity)} tBCH</b>${indexed ? ` | ${info!.poolCount} pool${info!.poolCount === 1 ? '' : 's'}` : ' | on-chain, not yet on Cauldron'}`;
+  html += `\n💵 Price: <b>${m.px(p.price)}</b>${info && (info.change24hPct !== null || info.change7dPct !== null) ? ` | 24h <b>${pct(info.change24hPct)}</b> | 7d <b>${pct(info.change7dPct)}</b>` : ''}`;
+  html += `\n💧 Liq: <b>${bchShort(liquidity)} tBCH</b>${m.approx(liquidity)}${indexed ? ` | ${info!.poolCount} pool${info!.poolCount === 1 ? '' : 's'}` : ' | on-chain, not yet on Cauldron'}`;
   if (info?.listedAt) {
     const days = Math.max(0, Math.floor(((d.now?.() ?? Date.now()) - info.listedAt) / 86_400_000));
     html += `\n🕒 Listed: <b>${days === 0 ? 'today' : `${days}d ago`}</b>`;
@@ -336,7 +351,7 @@ async function tokenScreen(d: UiDeps, userId: number): Promise<Screen> {
   const b = await d.vault.balance(v).catch(() => null);
   const held = b ? heldOf(b, category) : 0n;
   const heldValue = held ? BigInt(Math.floor(Number(held) * p.price)) : 0n;
-  html += `\n\n💼 <b>${esc(w.label)}</b> ${b ? `${bchShort(b.sats)} tBCH` : '?'} | <b>${fmtInt(held)}</b> ${esc(name)}${held ? ` ≈ ${bchShort(heldValue)} tBCH` : ''}`;
+  html += `\n\n💼 <b>${esc(w.label)}</b> ${b ? `${bchShort(b.sats)} tBCH` : '?'} | <b>${fmtInt(held)}</b> ${esc(name)}${held ? ` ≈ ${bchShort(heldValue)} tBCH${m.approx(heldValue)}` : ''}`;
   try {
     const q = d.trade.quote(p.pools ?? p.pool, 'buy', QUICK_BUYS[1]);
     const impact = ((q.priceAfter / q.priceBefore) - 1) * 100;
@@ -348,7 +363,7 @@ async function tokenScreen(d: UiDeps, userId: number): Promise<Screen> {
   if (b && b.sats > 0n && free < QUICK_BUYS[0] + 5_000n) {
     html += `\n⚠️ No free BCH in ${esc(w.label)} to buy with. Deposit to it to buy more.`;
   }
-  html += `\n\nℹ️ <i>${d.autoRefreshMs ? `auto ${Math.round(d.autoRefreshMs / 1000)}s` : 'tap 🔄 to refresh'}</i> · one tap = trade`;
+  html += `\n\nℹ️ <i>${d.autoRefreshMs ? `auto ${Math.round(d.autoRefreshMs / 1000)}s` : 'tap 🔄 to refresh'}</i> · one tap = trade${m.note()}`;
 
   // Buttons: trade first, then settings, then tools, then nav.
   kb.push([...QUICK_BUYS.map((sats, i) => btn(`🟢 ${bchShort(sats)}`, `t:q:${i}`, 'success')), btn('🟢 X', 't:x', 'success')]);
@@ -370,16 +385,16 @@ async function limitScreen(d: UiDeps, userId: number): Promise<Screen> {
   if (!s.token) return homeScreen(d, userId);
   s.limit ??= { kind: 'dip', triggerPct: -10, amountSats: QUICK_BUYS[1], sellBps: 5000n };
   const L = s.limit;
-  const p = await d.trade.price(s.token.category);
+  const [p, m] = await Promise.all([d.trade.price(s.token.category), moneyFor(d, userId)]);
   const name = tokenLabel(d, s.token.category);
   if (!p) return { html: 'No pool for this token right now.', keyboard: [navRow()] };
   const trig = p.price * (1 + L.triggerPct / 100);
   const sign = `${L.triggerPct > 0 ? '+' : ''}${L.triggerPct}%`;
   const title = L.kind === 'dip' ? '🟢 Buy the dip' : L.kind === 'tp' ? '💰 Take profit' : L.kind === 'stop' ? '🛑 Stop loss' : '🔔 Price alert';
   const what = L.kind === 'alert'
-    ? `message you when ${esc(name)} ${L.triggerPct > 0 ? 'rises' : 'falls'} to <b>${fmtPrice(trig)}</b> (${sign}). No trade.`
-    : `${L.kind === 'dip' ? `buy <b>${bchShort(L.amountSats)} tBCH</b> of ${esc(name)}` : `sell <b>${Number(L.sellBps) / 100}%</b> of your ${esc(name)}`} when the price ${L.kind === 'tp' ? 'rises' : 'falls'} to <b>${fmtPrice(trig)}</b> (${sign}).`;
-  const html = `<b>${title}</b> · ${esc(name)}\n💵 Price now <b>${fmtPrice(p.price)}</b> sats\n\n${what[0].toUpperCase()}${what.slice(1)}\n\n⏱ Checked every 20 s · expires in ${ORDER_TTL_DAYS} days${L.kind === 'stop' ? '\n🛑 Stops accept up to 10% slippage so they still fill in a fast drop' : ''}`;
+    ? `message you when ${esc(name)} ${L.triggerPct > 0 ? 'rises' : 'falls'} to <b>${m.px(trig)}</b> (${sign}). No trade.`
+    : `${L.kind === 'dip' ? `buy <b>${bchShort(L.amountSats)} tBCH</b> of ${esc(name)}` : `sell <b>${Number(L.sellBps) / 100}%</b> of your ${esc(name)}`} when the price ${L.kind === 'tp' ? 'rises' : 'falls'} to <b>${m.px(trig)}</b> (${sign}).`;
+  const html = `<b>${title}</b> · ${esc(name)}\n💵 Price now <b>${m.px(p.price)}</b>\n\n${what[0].toUpperCase()}${what.slice(1)}\n\n⏱ Checked every 20 s · expires in ${ORDER_TTL_DAYS} days${L.kind === 'stop' ? '\n🛑 Stops accept up to 10% slippage so they still fill in a fast drop' : ''}${m.note()}`;
   const kinds: Array<[LimitKind, string]> = [['dip', '🟢 Dip'], ['tp', '💰 TP'], ['stop', '🛑 Stop'], ['alert', '🔔 Alert']];
   const kb: InlineKeyboard = [
     kinds.map(([k, label]) => btn(tick(L.kind === k, label), `l:k:${k}`, L.kind === k ? 'primary' : undefined)),
@@ -392,15 +407,16 @@ async function limitScreen(d: UiDeps, userId: number): Promise<Screen> {
   return { html, keyboard: kb };
 }
 
-function ordersScreen(d: UiDeps, userId: number): Screen {
+async function ordersScreen(d: UiDeps, userId: number): Promise<Screen> {
   const open = d.trade.orders.list(userId, 'open');
+  const m = await moneyFor(d, userId);
   const wallets = new Map(d.wallets.list(userId).map(w => [w.id, w.label]));
-  const lines = open.map(o => `${esc(orderLine(d.trade.tokens, o))}${o.wallet_id ? ` · ${esc(wallets.get(o.wallet_id) ?? '?')}` : ''}`);
+  const lines = open.map(o => `${esc(orderLine(d.trade.tokens, o, m))}${o.wallet_id ? ` · ${esc(wallets.get(o.wallet_id) ?? '?')}` : ''}`);
   const kb: InlineKeyboard = [];
-  for (let i = 0; i < open.length; i += 3) kb.push(open.slice(i, i + 3).map(o => btn(`✖ #${o.id}`, `o:c:${o.id}`)));
+  for (let i = 0; i < open.length; i += 3) kb.push(open.slice(i, i + 3).map(o => btn(`✖ #${o.num}`, `o:c:${o.num}`)));
   if (open.length) kb.push([btn('✖ Cancel all', 'o:ca')]);
   kb.push(menuRow());
-  return { html: `⏰ <b>Limit orders</b>\n\n${lines.length ? lines.join('\n') : 'No open orders. Open a token (paste its id) and tap ⏰ Limit / TP / SL.'}`, keyboard: kb };
+  return { html: `⏰ <b>Limit orders</b>\n\n${lines.length ? lines.join('\n') : 'No open orders. Open a token (paste its id) and tap ⏰ Limit / TP / SL.'}${m.note()}`, keyboard: kb };
 }
 
 async function walletsScreen(d: UiDeps, userId: number): Promise<Screen> {
@@ -409,13 +425,14 @@ async function walletsScreen(d: UiDeps, userId: number): Promise<Screen> {
   const kb: InlineKeyboard = [];
   for (let i = 0; i < wallets.length; i += 3) kb.push(wallets.slice(i, i + 3).map(w => btn(`${w.id === active?.id ? '🟢 ' : ''}${w.label}`, `w:i:${w.id}`)));
   kb.push([btn(`➕ New ${WALLET_NOUN}`, 'w:n')], menuRow());
+  const m = await moneyFor(d, userId);
   const lines = await Promise.all(wallets.map(async w => {
     const v = walletVault(d, w);
     const b = await d.vault.balance(v).catch(() => null);
     const kind = w.preset === 'custom' ? '🛠 custom' : '⚡ default';
-    return `${w.id === active?.id ? '🟢' : '⚪'} <b>${esc(w.label)}</b> · ${kind} · ${b ? `${bchShort(b.sats)} tBCH` : '?'}`;
+    return `${w.id === active?.id ? '🟢' : '⚪'} <b>${esc(w.label)}</b> · ${kind} · ${b ? `${bchShort(b.sats)} tBCH${m.approx(b.sats)}` : '?'}`;
   }));
-  return { html: `👛 <b>${WALLET_NOUN}s</b>\n\n${lines.join('\n') || 'None yet.'}\n\nTap one for details, deposit, withdraw or its rescue file.`, keyboard: kb };
+  return { html: `👛 <b>${WALLET_NOUN}s</b>\n\n${lines.join('\n') || 'None yet.'}\n\nTap one for details, deposit, withdraw or its rescue file.${m.note()}`, keyboard: kb };
 }
 
 async function walletDetailScreen(d: UiDeps, userId: number, id: number): Promise<Screen> {
@@ -423,15 +440,15 @@ async function walletDetailScreen(d: UiDeps, userId: number, id: number): Promis
   if (!w) return walletsScreen(d, userId);
   const v = walletVault(d, w);
   const active = d.wallets.active(userId)?.id === w.id;
-  const [b, budget] = await Promise.all([d.vault.balance(v).catch(() => null), d.vault.budget(v).catch(() => null)]);
+  const [b, budget, m] = await Promise.all([d.vault.balance(v).catch(() => null), d.vault.budget(v).catch(() => null), moneyFor(d, userId)]);
   const g = guardrailLines(v.params);
   const left = budget ? `\nLeft today: ${bchShort(budget.sats)} tBCH, ${budget.trades} trades` : '';
   const pnl = d.vault.pnl ? await d.vault.pnl(d.vault.address(v)).catch(() => null) : null;
   const sgn = (x: bigint) => `${x > 0n ? '+' : x < 0n ? '−' : ''}${bchShort(x < 0n ? -x : x)}`;
   const pnlLine = pnl && pnl.trades > 0
-    ? `\n📈 PnL: <b>${sgn(pnl.realizedSats + pnl.unrealizedSats)} tBCH</b> (${sgn(pnl.realizedSats)} realized, ${sgn(pnl.unrealizedSats)} open) · ${pnl.trades} trades, ${bchShort(pnl.volumeSats)} tBCH volume`
+    ? `\n📈 PnL: <b>${sgn(pnl.realizedSats + pnl.unrealizedSats)} tBCH</b>${m.approx(pnl.realizedSats + pnl.unrealizedSats)} (${sgn(pnl.realizedSats)} realized, ${sgn(pnl.unrealizedSats)} open) · ${pnl.trades} trades, ${bchShort(pnl.volumeSats)} tBCH volume`
     : '';
-  const html = `👛 <b>${esc(w.label)}</b>${active ? ' 🟢 active' : ''}\n<code>${esc(d.vault.address(v))}</code>\n\nBalance: ${b ? `${bchShort(b.sats)} tBCH${b.tokens.length ? ` + ${b.tokens.length} token(s)` : ''}` : '?'}${pnlLine}\nWithdrawals always go to:\n<code>${esc(w.withdraw_address)}</code>\n\n<b>Guardrails</b> (on-chain, fixed)\n${g}${left}`;
+  const html = `👛 <b>${esc(w.label)}</b>${active ? ' 🟢 active' : ''}\n<code>${esc(d.vault.address(v))}</code>\n\nBalance: ${b ? `${bchShort(b.sats)} tBCH${m.approx(b.sats)}${b.tokens.length ? ` + ${b.tokens.length} token(s)` : ''}` : '?'}${pnlLine}\nWithdrawals always go to:\n<code>${esc(w.withdraw_address)}</code>\n\n<b>Guardrails</b> (on-chain, fixed)\n${g}${left}${m.note()}`;
   const kb: InlineKeyboard = [
     [...(active ? [] : [btn('🟢 Make active', `w:a:${w.id}`)]), btn('📥 Deposit', `d:${w.id}`), btn('📤 Withdraw', `x:${w.id}`)],
     [btn('📈 PnL', `n:${w.id}`), btn('📄 Rescue file', `w:f:${w.id}`), ...(b && b.utxoCount === 0 ? [btn('🗄 Archive', `w:z:${w.id}`)] : [])],
@@ -509,9 +526,12 @@ async function withdrawScreen(d: UiDeps, userId: number, walletId?: number): Pro
 
 function settingsScreen(d: UiDeps, userId: number): Screen {
   const st = d.wallets.settings(userId);
+  const cur = isCurrency(st.currency) ? st.currency : 'BCH';
+  const curRows: InlineKeyboard = [];
+  for (let i = 0; i < CURRENCIES.length; i += 5) curRows.push(CURRENCIES.slice(i, i + 5).map(c => btn(tick(cur === c.code, c.label), `g:c:${c.code}`)));
   return {
-    html: `⚙️ <b>Settings</b>\n\nSlippage: <b>${st.slippage_bps / 100}%</b> (buys and sells fail rather than fill worse than this)\nSaved withdrawal address: ${st.withdraw_address ? `<code>${esc(st.withdraw_address)}</code>` : 'none'} (used as the default for new wallets)`,
-    keyboard: [SLIPPAGES.map(bps => btn(tick(st.slippage_bps === bps, `${bps / 100}%`), `g:s:${bps}`)), menuRow()],
+    html: `⚙️ <b>Settings</b>\n\nSlippage: <b>${st.slippage_bps / 100}%</b> (buys and sells fail rather than fill worse than this)\nSaved withdrawal address: ${st.withdraw_address ? `<code>${esc(st.withdraw_address)}</code>` : 'none'} (used as the default for new wallets)\n\n💱 Show prices in: <b>${cur}</b>\n<i>Display only: orders and trades always run in BCH, so a trigger never moves with exchange rates.${d.network !== 'mainnet' && cur !== 'BCH' ? ' On this test network, values use the mainnet BCH rate.' : ''}</i>`,
+    keyboard: [SLIPPAGES.map(bps => btn(tick(st.slippage_bps === bps, `${bps / 100}%`), `g:s:${bps}`)), ...curRows, menuRow()],
   };
 }
 
@@ -567,7 +587,9 @@ async function marketTrade(d: UiDeps, userId: number, side: 'buy' | 'sell', amou
   const r = await d.trade.signer.trade(req);
   if (!r.ok) return `❌ Not traded: ${esc(explainFailure(r))}`;
   const name = esc(tokenLabel(d, category));
-  return `✅ ${r.side === 'buy' ? `Bought <b>${fmtInt(BigInt(r.tokens))}</b> ${name} for ${bchShort(BigInt(r.sats))} tBCH` : `Sold <b>${fmtInt(BigInt(r.tokens))}</b> ${name} for ${bchShort(BigInt(r.sats))} tBCH`} · ${esc(w.label)}\n${r.venues?.length ? `🧭 via ${esc(r.venues.join(' + '))}${r.txids && r.txids.length > 1 ? ` (${r.txids.length} txs)` : ''}\n` : ''}${r.partial ? '⚠️ Partly filled, the rest was not traded.\n' : ''}Fee ${r.minerFee} sats network${r.platformFee && r.platformFee !== '0' ? ` + ${r.platformFee} Minty (1%)` : ''}${r.protocolFee && r.protocolFee !== '0' ? ` + ${r.protocolFee} DEX` : ''} · price ${fmtPrice(r.priceBefore)} → ${fmtPrice(r.priceAfter)}${r.budgetSpent ? `\nBudget used today: ${bchShort(BigInt(r.budgetSpent))} tBCH, ${r.budgetTrades} trades` : ''}\n<a href="${EXPLORER}${r.txid}">View transaction</a>`;
+  const m = await moneyFor(d, userId);
+  const forSats = `${bchShort(BigInt(r.sats))} tBCH${esc(m.approx(BigInt(r.sats)))}`;
+  return `✅ ${r.side === 'buy' ? `Bought <b>${fmtInt(BigInt(r.tokens))}</b> ${name} for ${forSats}` : `Sold <b>${fmtInt(BigInt(r.tokens))}</b> ${name} for ${forSats}`} · ${esc(w.label)}\n${r.venues?.length ? `🧭 via ${esc(r.venues.join(' + '))}${r.txids && r.txids.length > 1 ? ` (${r.txids.length} txs)` : ''}\n` : ''}${r.partial ? '⚠️ Partly filled, the rest was not traded.\n' : ''}Fee ${r.minerFee} sats network${r.platformFee && r.platformFee !== '0' ? ` + ${r.platformFee} Minty (1%)` : ''}${r.protocolFee && r.protocolFee !== '0' ? ` + ${r.protocolFee} DEX` : ''} · price ${fmtPrice(r.priceBefore)} → ${fmtPrice(r.priceAfter)}${r.budgetSpent ? `\nBudget used today: ${bchShort(BigInt(r.budgetSpent))} tBCH, ${r.budgetTrades} trades` : ''}\n<a href="${EXPLORER}${r.txid}">View transaction</a>`;
 }
 
 /** "0.005", "50%" (of free BCH / of the token held) or a token count -> a partial withdrawal. */
@@ -656,9 +678,10 @@ async function createOrder(d: UiDeps, userId: number, chatId: number): Promise<s
     slippage_bps: L.kind === 'stop' ? STOP_SLIPPAGE_BPS : DEFAULT_SLIPPAGE_BPS, kind: L.kind,
     expires_at: new Date((d.now?.() ?? Date.now()) + ORDER_TTL_DAYS * 86_400_000).toISOString(),
   });
+  const m = await moneyFor(d, userId);
   return L.kind === 'alert'
-    ? `✅ Alert #${id} set at ${fmtPrice(trigger)} (${L.triggerPct > 0 ? '+' : ''}${L.triggerPct}%).`
-    : `✅ Order #${id} set: ${L.kind === 'dip' ? 'buy' : 'sell'} at ${fmtPrice(trigger)} (${L.triggerPct > 0 ? '+' : ''}${L.triggerPct}%).`;
+    ? `✅ Alert #${id} set at ${esc(m.px(trigger))} (${L.triggerPct > 0 ? '+' : ''}${L.triggerPct}%).`
+    : `✅ Order #${id} set: ${L.kind === 'dip' ? 'buy' : 'sell'} at ${esc(m.px(trigger))} (${L.triggerPct > 0 ? '+' : ''}${L.triggerPct}%).`;
 }
 
 /**
@@ -737,7 +760,7 @@ export async function handleUiCallback(d: UiDeps, q: TgCallbackQuery): Promise<v
   switch (a) {
     case 'noop': break;
     case 'h': await show(homeScreen(d, userId)); break;
-    case 'b': await show(buyPickScreen(d)); break;
+    case 'b': await show(buyPickScreen(d, userId)); break;
     case 's': await show(positionsScreen(d, userId, true)); break;
     case 'p': {
       if (b === undefined) { await show(positionsScreen(d, userId)); break; }
@@ -785,6 +808,7 @@ export async function handleUiCallback(d: UiDeps, q: TgCallbackQuery): Promise<v
     }
     case 'g':
       if (b === 's' && SLIPPAGES.includes(Number(c))) d.wallets.updateSettings(userId, { slippage_bps: Number(c) });
+      if (b === 'c' && isCurrency(c)) d.wallets.updateSettings(userId, { currency: c });
       await show(settingsScreen(d, userId));
       break;
     case 'w': {
@@ -971,7 +995,7 @@ export async function handleUiCommand(d: UiDeps, msg: TgMessage, command: string
       await render(d, userId, chatId, await positionsScreen(d, userId));
       return true;
     case 'orders':
-      await render(d, userId, chatId, ordersScreen(d, userId));
+      await render(d, userId, chatId, await ordersScreen(d, userId));
       return true;
     case 'deposit':
       await render(d, userId, chatId, await depositScreen(d, userId));
@@ -988,7 +1012,7 @@ export async function handleUiCommand(d: UiDeps, msg: TgMessage, command: string
       if (args.trim().split(/\s+/).length > 1) return false; // "/buy TEST 0.001" keeps its text flow
       const cat = args.trim() ? resolveAnyToken(d, args) : null;
       if (cat) { await openTokenPanel(d, userId, chatId, cat); return true; }
-      await render(d, userId, chatId, command === 'buy' ? await buyPickScreen(d) : await positionsScreen(d, userId, true));
+      await render(d, userId, chatId, command === 'buy' ? await buyPickScreen(d, userId) : await positionsScreen(d, userId, true));
       return true;
     }
   }

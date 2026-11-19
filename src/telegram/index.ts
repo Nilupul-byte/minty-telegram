@@ -17,6 +17,7 @@ import { secretMatches, isValidSecretToken, readLimitsFromEnv } from './routing.
 import type { BotIdentity, TgUpdate } from './types.js';
 import { resolveDryRun } from '../dry-run.js';
 import { mintyAnswerFromEnv } from '../minty/answer-client.js';
+import { RateFeed } from './fiat.js';
 import {
   markTelegramUpdateSeen, logTelegramMessage, getRecentTelegramMessages, getTelegramUsage,
   isTelegramChatEnabled, setTelegramChatEnabled, getTelegramVault, createTelegramVault, deleteTelegramVault,
@@ -103,6 +104,8 @@ const market = vaultConfig ? new Market({ network: 'chipnet', electrumHost: vaul
 const signer = signerFromEnv();
 // Q&A is answered by Minty's backend (persona lives in the Minty repo).
 const askMinty = mintyAnswerFromEnv();
+// Display currency rates (BitPay, CoinGecko fallback; cached). Display only, never used to trade.
+const rateFeed = new RateFeed();
 
 // Stats (public /stats page + per-wallet PnL in the bot), from the signer's ledger.
 const stats = market && signer?.ledger ? new StatsService({
@@ -163,6 +166,7 @@ function uiDeps(dry: boolean): UiDeps | undefined {
   const log = (what: string) => async (..._a: unknown[]) => { console.log(`[telegram] DRY RUN ui ${what}`); return { message_id: 0 }; };
   return {
     network: s.network,
+    fiat: rateFeed,
     io: dry
       ? { send: log('send'), edit: async () => { console.log('[telegram] DRY RUN ui edit'); }, answer: async () => undefined, sendDocument: async () => { console.log('[telegram] DRY RUN ui document'); } }
       : { send: (c, h, o) => sendPanel(c, h, o), edit: (c, m, h, o) => editPanel(c, m, h, o), answer: answerCallback, sendDocument, remove: deletePanel },

@@ -157,10 +157,13 @@ export interface TelegramWalletRow {
   params_json: string; preset: string; archived: number; created_at: string;
 }
 /** slippage_bps = buy slippage; sell_slippage_bps = sell slippage. */
-export interface TelegramUserSettings { user_id: number; active_wallet_id: number | null; slippage_bps: number; sell_slippage_bps: number; withdraw_address: string | null }
+export interface TelegramUserSettings { user_id: number; active_wallet_id: number | null; slippage_bps: number; sell_slippage_bps: number; withdraw_address: string | null; /** Display currency (src/telegram/fiat.ts), default BCH. Display only. */ currency: string }
 
 if (!(db.prepare("PRAGMA table_info(telegram_user_settings)").all() as Array<{ name: string }>).some(c => c.name === 'sell_slippage_bps')) {
   db.exec('ALTER TABLE telegram_user_settings ADD COLUMN sell_slippage_bps INTEGER NOT NULL DEFAULT 200');
+}
+if (!(db.prepare("PRAGMA table_info(telegram_user_settings)").all() as Array<{ name: string }>).some(c => c.name === 'currency')) {
+  db.exec("ALTER TABLE telegram_user_settings ADD COLUMN currency TEXT NOT NULL DEFAULT 'BCH'");
 }
 
 export function listWallets(userId: number): TelegramWalletRow[] {
@@ -173,17 +176,17 @@ export function getWallet(userId: number, id: number): TelegramWalletRow | null 
 
 export function getUserSettings(userId: number): TelegramUserSettings {
   return (db.prepare('SELECT * FROM telegram_user_settings WHERE user_id = ?').get(userId) as TelegramUserSettings | undefined)
-    ?? { user_id: userId, active_wallet_id: null, slippage_bps: 200, sell_slippage_bps: 200, withdraw_address: null };
+    ?? { user_id: userId, active_wallet_id: null, slippage_bps: 200, sell_slippage_bps: 200, withdraw_address: null, currency: 'BCH' };
 }
 
 export function updateUserSettings(userId: number, patch: Partial<Omit<TelegramUserSettings, 'user_id'>>): void {
   const cur = getUserSettings(userId);
   const next = { ...cur, ...patch };
   db.prepare(`
-    INSERT INTO telegram_user_settings (user_id, active_wallet_id, slippage_bps, sell_slippage_bps, withdraw_address) VALUES (?, ?, ?, ?, ?)
+    INSERT INTO telegram_user_settings (user_id, active_wallet_id, slippage_bps, sell_slippage_bps, withdraw_address, currency) VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(user_id) DO UPDATE SET active_wallet_id = excluded.active_wallet_id, slippage_bps = excluded.slippage_bps,
-      sell_slippage_bps = excluded.sell_slippage_bps, withdraw_address = excluded.withdraw_address
-  `).run(userId, next.active_wallet_id, next.slippage_bps, next.sell_slippage_bps, next.withdraw_address);
+      sell_slippage_bps = excluded.sell_slippage_bps, withdraw_address = excluded.withdraw_address, currency = excluded.currency
+  `).run(userId, next.active_wallet_id, next.slippage_bps, next.sell_slippage_bps, next.withdraw_address, next.currency);
 }
 
 /** The wallet trades go to: the chosen active one, else the first. */
@@ -264,6 +267,16 @@ db.exec(`
 if (!(db.prepare("PRAGMA table_info(telegram_orders)").all() as Array<{ name: string }>).some(c => c.name === 'wallet_id')) {
   db.exec('ALTER TABLE telegram_orders ADD COLUMN wallet_id INTEGER');
 }
+// Per-user order numbers (2026-11-19): a user's 1st order is #1, 2nd #2, ... Never reused or
+// renumbered, independent of other users. `id` stays the internal key. Older rows are numbered
+// per user in creation order.
+if (!(db.prepare("PRAGMA table_info(telegram_orders)").all() as Array<{ name: string }>).some(c => c.name === 'num')) {
+  db.exec(`
+    ALTER TABLE telegram_orders ADD COLUMN num INTEGER;
+    UPDATE telegram_orders SET num = (SELECT COUNT(*) FROM telegram_orders t2 WHERE t2.user_id = telegram_orders.user_id AND t2.id <= telegram_orders.id);
+  `);
+}
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_telegram_orders_user_num ON telegram_orders (user_id, num)');
 
 export interface TelegramOrderRow {
   id: number; user_id: number; chat_id: number; side: 'buy' | 'sell'; category: string; amount: string;
@@ -271,17 +284,22 @@ export interface TelegramOrderRow {
   status: 'open' | 'filled' | 'failed' | 'cancelled' | 'expired'; note: string | null; txid: string | null;
   created_at: string; updated_at: string; expires_at: string;
   wallet_id?: number | null;
+  /** The user's own order number (#1, #2, ...), shown everywhere instead of `id`. */
+  num: number;
 }
 
-export function createTelegramOrder(o: Omit<TelegramOrderRow, 'id' | 'status' | 'note' | 'txid' | 'created_at' | 'updated_at'>): number {
+/** Stores a new order and returns its per-user number (what the user sees as #n). */
+export function createTelegramOrder(o: Omit<TelegramOrderRow, 'id' | 'num' | 'status' | 'note' | 'txid' | 'created_at' | 'updated_at'>): number {
   const now = new Date().toISOString();
-  const r = db.prepare(`
-    INSERT INTO telegram_orders (user_id, chat_id, side, category, amount, trigger_price, direction, ref_price, slippage_bps, kind, created_at, updated_at, expires_at, wallet_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(o.user_id, o.chat_id, o.side, o.category, o.amount, o.trigger_price, o.direction, o.ref_price, o.slippage_bps, o.kind, now, now, o.expires_at, o.wallet_id ?? null);
-  return Number(r.lastInsertRowid);
+  return db.transaction(() => {
+    const num = (db.prepare('SELECT COALESCE(MAX(num), 0) + 1 AS n FROM telegram_orders WHERE user_id = ?').get(o.user_id) as { n: number }).n;
+    db.prepare(`
+      INSERT INTO telegram_orders (user_id, chat_id, side, category, amount, trigger_price, direction, ref_price, slippage_bps, kind, created_at, updated_at, expires_at, wallet_id, num)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(o.user_id, o.chat_id, o.side, o.category, o.amount, o.trigger_price, o.direction, o.ref_price, o.slippage_bps, o.kind, now, now, o.expires_at, o.wallet_id ?? null, num);
+    return num;
+  })();
 }
-
 export function listTelegramOrders(userId: number, status: TelegramOrderRow['status'] | 'all' = 'open'): TelegramOrderRow[] {
   return (status === 'all'
     ? db.prepare('SELECT * FROM telegram_orders WHERE user_id = ? ORDER BY id DESC LIMIT 30').all(userId)
@@ -298,11 +316,11 @@ export function updateTelegramOrder(id: number, patch: { status?: TelegramOrderR
   `).run(patch.status ?? null, patch.note ?? null, patch.txid ?? null, new Date().toISOString(), id);
 }
 
-/** Cancels one open order (or all when id is null) for a user. Returns how many changed. */
-export function cancelTelegramOrders(userId: number, id: number | null): number {
+/** Cancels one open order by its per-user number (null = all open orders). Returns how many. */
+export function cancelTelegramOrders(userId: number, num: number | null): number {
   const now = new Date().toISOString();
-  const r = id === null
+  const r = num === null
     ? db.prepare("UPDATE telegram_orders SET status = 'cancelled', updated_at = ? WHERE user_id = ? AND status = 'open'").run(now, userId)
-    : db.prepare("UPDATE telegram_orders SET status = 'cancelled', updated_at = ? WHERE user_id = ? AND id = ? AND status = 'open'").run(now, userId, id);
+    : db.prepare("UPDATE telegram_orders SET status = 'cancelled', updated_at = ? WHERE user_id = ? AND num = ? AND status = 'open'").run(now, userId, num);
   return r.changes;
 }
