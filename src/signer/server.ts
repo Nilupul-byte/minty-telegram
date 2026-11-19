@@ -22,8 +22,7 @@ import { allowlistRoot, DEFAULT_MAX_WITHDRAW_FEE } from '../vault/vendor/allowli
 import { poolLock, type Pool } from '../vault/vendor/pools.js';
 import { buildGenesis, buildMerge, buildTrade, buildWithdrawAmount, walletContracts, paramsToJson, TOKEN_COIN_SATS, type WalletParams, type WithdrawWhat } from '../vault/vendor/wallet.js';
 import { parseWallet } from '../vault/wallet-record.js';
-import { afterFee, LEG_COST, Market, platformFeeBps, SELL_FEE_EST, TRADE_FEE_RESERVE, type ChainCoin } from '../vault/market.js';
-import { bestRoute } from '../vault/vendor/router.js';
+import { afterFee, LEG_COST, Market, planOrder, platformFeeBps, poolKey, sellSizes, TRADE_FEE_RESERVE, type ChainCoin } from '../vault/market.js';
 import { fundContract, fundLock } from '../vault/wallet-record.js';
 import { DEFAULT_GUARDRAILS, guardrailsFromJson, validateGuardrails, type GuardrailsJson } from '../vault/presets.js';
 import { makeKeyRing } from './keys.js';
@@ -219,46 +218,6 @@ async function cashCoinFor(params: WalletParams, lock: Uint8Array, need: bigint)
   }
 }
 
-const outpoint = (p: Pool) => `${p.utxo.txid}:${p.utxo.vout}`;
-
-interface PlannedTx { coinIndex: number; legs: Array<{ poolKey: string; amount: bigint; cost: bigint }>; cost: bigint; expected: bigint }
-
-/**
- * Plans the whole order before anything is sent. A buy is one atomic tx; a %
- * sell is one atomic tx per token coin the wallet holds (only one wallet coin
- * can trade per tx). Each tx is routed on SIMULATED pool states (earlier txs
- * move the pools), so its expected output is what it will really get. The
- * total floor is checked once up front; each tx then gets a floor in
- * proportion to its own expected output.
- */
-function planOrder(pools: Pool[], side: 'buy' | 'sell', sizes: bigint[]): { txs: PlannedTx[]; expected: bigint } | null {
-  const sim = new Map(pools.map(p => [outpoint(p), p]));
-  const txs: PlannedTx[] = [];
-  for (const [coinIndex, size] of sizes.entries()) {
-    const keyOf = new Map([...sim].map(([k, p]) => [p, k]));
-    const route = bestRoute([...sim.values()], side, size, { legCost: LEG_COST });
-    if (!route) return null;
-    const legs = [];
-    for (const l of route.legs) {
-      const key = keyOf.get(l.pool)!;
-      const p = l.pool, t = p.utxo.token!;
-      const q = side === 'buy'
-        ? { sats: p.utxo.satoshis + l.amount, tokens: t.amount - l.out }
-        : { sats: p.utxo.satoshis - (l.out + l.protocolFee), tokens: t.amount + l.amount };
-      sim.set(key, { ...p, utxo: { ...p.utxo, satoshis: q.sats, token: { ...t, amount: q.tokens } } });
-      legs.push({ poolKey: key, amount: l.amount, cost: l.cost });
-    }
-    const gross = route.legs.reduce((t, l) => t + l.out, 0n);
-    const cost = legs.reduce((t, l) => t + l.cost, 0n);
-    const feeBase = side === 'buy' ? route.legs.reduce((t, l) => t + l.amount, 0n) : route.legs.reduce((t, l) => t + l.out + l.protocolFee, 0n);
-    const raw = (feeBase * feeBps) / 10_000n;
-    const fee = raw >= 546n ? raw : 0n;
-    // Sells: net of Minty's fee and a conservative miner fee, as the wallet receives it.
-    txs.push({ coinIndex, legs, cost: cost + fee, expected: side === 'buy' ? gross : gross - fee - SELL_FEE_EST - LEG_COST * BigInt(legs.length - 1) });
-  }
-  return { txs, expected: txs.reduce((t, x) => t + x.expected, 0n) };
-}
-
 async function executeWalletTrade(req: TradeRequest, params: WalletParams, allowlist: string[], fundAddress: string, lock: Uint8Array): Promise<TradeResult> {
   const done: Leg[] = [];
   let failure: TradeResult | null = null;
@@ -274,8 +233,11 @@ async function executeWalletTrade(req: TradeRequest, params: WalletParams, allow
   } else {
     const held = (await market.coinsAt(lock)).filter(c => c.token?.category === req.category && !c.token.nft).sort((a, b) => Number(b.token!.amount - a.token!.amount));
     if (held.length === 0) return { ok: false, code: 'no_tokens', message: 'the wallet holds none of this token' };
+    // A % of ALL coins, filled from the largest coin first (fewest txs, one miner fee each);
+    // the bot's quotes use the same split (sellQuote in market.ts).
+    const split = req.amountKind === 'bps' ? sellSizes(held.map(c => c.token!.amount), BigInt(req.amount), params.maxSellBps) : [];
     const plan = req.amountKind === 'bps'
-      ? held.map(c => ({ c, amt: (c.token!.amount * BigInt(req.amount)) / 10_000n })).filter(x => x.amt > 0n)
+      ? held.map((c, i) => ({ c, amt: split[i] })).filter(x => x.amt > 0n)
       : [{ c: held[0], amt: BigInt(req.amount) < held[0].token!.amount ? BigInt(req.amount) : held[0].token!.amount }];
     if (plan.length === 0) return { ok: false, code: 'too_small', message: 'sell amount rounds to zero' };
     coins = plan.map(x => x.c);
@@ -284,7 +246,7 @@ async function executeWalletTrade(req: TradeRequest, params: WalletParams, allow
 
   // Plan from fresh chain reads (never the bot's quote), check the floor once.
   const pools = await market.pools(req.category);
-  const order = planOrder(pools, req.side, sizes);
+  const order = planOrder(pools, req.side, sizes, feeBps);
   if (!order) return noPool;
   if (order.expected < minOut) return { ok: false, code: 'slippage', message: `price moved: best route gives ${order.expected} ${req.side === 'buy' ? 'tokens' : 'sats'}, minimum was ${minOut}` };
 
@@ -292,7 +254,7 @@ async function executeWalletTrade(req: TradeRequest, params: WalletParams, allow
   const stop = breaker.check(fundAddress, req.side === 'buy' ? BigInt(req.amount) : order.expected, params.maxLossPerWindowSats);
   if (stop) return { ok: false, ...stop };
 
-  const live = new Map(pools.map(p => [outpoint(p), p])); // plan pool key -> its current coin
+  const live = new Map(pools.map(p => [poolKey(p), p])); // plan pool key -> its current coin
   for (const pt of order.txs) {
     const floor = order.expected > 0n ? (pt.expected * minOut) / order.expected : 0n;
     const coin = req.side === 'buy'

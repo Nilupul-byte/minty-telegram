@@ -147,6 +147,12 @@ The fee is `PLATFORM_FEE_BPS` (default 100 = 1%, max 500) of the BCH side of eve
 
 It's paid as one more output of the same atomic trade transaction, to `SIGNER_FEE_ADDRESS` (default: the operator address), placed after the change slot and before any Guanaco fee outputs. Below dust (trades under ~0.000546 BCH) it is waived. It counts toward the wallet's per-trade cap and daily budget like any BCH leaving the wallet. The bot reads the same env var so quotes show it. The signer is the source of truth. Chipnet: buy `1d4e4087…`, sell `48639fe3…`.
 
+## Selling a % (wallets with several coins of a token)
+
+Every buy leaves its tokens in a new coin, so a wallet often holds one token in several coins, and one transaction can trade only one wallet coin. A % sell is `bps` of ALL coins of the token, filled from the largest coin first (`sellSizes` in `src/vault/market.ts`), so most sells are one transaction; a 100% sell uses every coin (one tx each). Each coin stays within the wallet's on-chain per-trade cap (`maxSellBps` of that coin).
+
+The signer plans the order with `planOrder` (simulated pool states, Minty's fee and a ~1,600-sat miner fee per tx) and refuses it if the plan is under the request's `minOut`. Every bot sell quote (`/sell`, the sell buttons, limit/stop/take-profit orders) uses `sellQuote`, which runs that same plan, so the slippage floor is always one the signer can meet. A sell too small to cover the network fee is refused in the bot. (Before 2026-11-19 the bot charged one miner fee while the signer charged one per coin, so small sells failed with "price moved".)
+
 ## Per-wallet trading keys + circuit breaker (signer)
 
 - **Per-wallet keys** (`src/signer/keys.ts`): each new wallet's trading key is `HMAC-SHA256(SIGNER_MASTER_SECRET, "minty-wallet-key/v1/" + stateCategory)`.

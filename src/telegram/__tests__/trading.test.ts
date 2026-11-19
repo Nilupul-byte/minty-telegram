@@ -5,7 +5,7 @@ import { hexToBin } from '@bitauth/libauth';
 import { parseBchAmount, parsePercent, parseTrigger, parseLevels, fmtBch } from '../trade-parse.js';
 import { handleTradeCommand, resolveToken, orderMinOut, triggered, type TradeDeps, type UserVault } from '../trade-commands.js';
 import { runOrderTick, resetArmed, type WatcherDeps } from '../order-watcher.js';
-import { quote } from '../../vault/market.js';
+import { quote, planOrder, sellQuote, sellSizes } from '../../vault/market.js';
 import { checkTradeRequest, DailyCounter, type SignerPolicy, type TradeRequest } from '../../signer/policy.js';
 import { allowlistRoot } from '../../vault/vendor/allowlist.js';
 import { paramsToJson, type WalletParams } from '../../vault/vendor/wallet.js';
@@ -158,11 +158,11 @@ describe('order execution', () => {
   it('buy limit min-out never pays above trigger + slippage', () => {
     const p = pool(5_200_000n, 1_000_000n);
     const o = { side: 'buy', amount: '100000', trigger_price: 5.3, direction: 'below', slippage_bps: 200, category: TEST } as TelegramOrderRow;
-    const plan = orderMinOut(o, p, quote, 0n);
+    const plan = orderMinOut(o, p, quote, []);
     expect('req' in plan).toBe(true);
     if ('req' in plan) expect(BigInt(plan.req.minOut)).toBeGreaterThanOrEqual(BigInt(Math.floor(100000 / (5.3 * 1.02))));
     // A huge buy would average far above the trigger: skipped, not sent.
-    expect('skip' in orderMinOut({ ...o, amount: '5000000', trigger_price: 5.2 }, p, quote, 0n)).toBe(true);
+    expect('skip' in orderMinOut({ ...o, amount: '5000000', trigger_price: 5.2 }, p, quote, [])).toBe(true);
   });
 
   it('triggers by direction', () => {
@@ -223,8 +223,6 @@ describe('order watcher', () => {
   });
 
   it('a % sell order is sized on ALL coins of the token (what the signer actually sells)', async () => {
-    const quoteSpy = vi.fn(quote);
-    wd.quote = quoteSpy;
     wd.vaultCoins = async () => [
       { txid: '11'.repeat(32), vout: 0, satoshis: 3_000n, confirmations: 1, token: { category: TEST, amount: 10_000n } },
       { txid: '22'.repeat(32), vout: 0, satoshis: 3_000n, confirmations: 1, token: { category: TEST, amount: 6_000n } },
@@ -232,7 +230,12 @@ describe('order watcher', () => {
     h.deps.orders.create({ user_id: 1, chat_id: 1, side: 'sell', category: TEST, amount: '5000', trigger_price: 5.5, direction: 'above', ref_price: 5.2, slippage_bps: 300, kind: 'tp', expires_at: new Date(Date.now() + 86_400_000).toISOString() });
     h.setPool(pool(6_000_000n, 1_000_000n)); // price 6 > 5.5
     await runOrderTick(wd);
-    expect(quoteSpy.mock.calls.some(c => c[1] === 'sell' && c[2] === 8_000n)).toBe(true); // 50% of 16,000, not of the largest coin
+    // 50% of 16,000 = 8,000 tokens, all from the largest coin (one tx), and the floor is one the signer's plan meets.
+    expect(h.signer.trade).toHaveBeenCalledTimes(1);
+    const req = h.signer.trade.mock.calls[0][0];
+    const plan = planOrder([pool(6_000_000n, 1_000_000n)], 'sell', sellSizes([10_000n, 6_000n], BigInt(req.amount)).filter(x => x > 0n))!;
+    expect(plan.txs).toHaveLength(1);
+    expect(plan.expected).toBeGreaterThanOrEqual(BigInt(req.minOut));
   });
 
   it('fills a dip order once the price drops to it, and leaves the rest open', async () => {
@@ -313,5 +316,43 @@ describe('signer policy', () => {
     expect(checkTradeRequest(req({ side: 'buy', amountKind: 'bps' }), policy, new DailyCounter())).toMatchObject({ code: 'bad_request' });
     const d = new DailyCounter(); d.add('v'); d.add('v');
     expect(checkTradeRequest(req(), policy, d, 'v')).toMatchObject({ code: 'daily_limit' });
+  });
+});
+
+describe('% sells over several coins (bot quote == signer plan)', () => {
+  it('fills from the largest coin first, within the per-coin cap', () => {
+    expect(sellSizes([30_698n, 85_161n, 101_932n, 5_205n], 233n)).toEqual([0n, 0n, 5_195n, 0n]);
+    expect(sellSizes([10n, 30n, 20n], 10_000n)).toEqual([10n, 30n, 20n]); // 100% sells every coin
+    expect(sellSizes([100n, 100n], 5_000n, 4_000n)).toEqual([40n, 40n]); // vault cap 40% per coin: 100 -> 40 + 40 (rest left)
+    expect(sellSizes([], 5_000n)).toEqual([]);
+  });
+
+  it('a small sell across 4 coins passes the signer floor (regression: 2026-11-19 Railway test)', () => {
+    const pools = [pool(10_054_868n, 525_009n), { ...pool(1_021_060n, 55_009n), utxo: { ...pool(1_021_060n, 55_009n).utxo, txid: '01'.repeat(32) } }];
+    const coins = [30_698n, 85_161n, 101_932n, 5_205n];
+    const sq = sellQuote(pools, coins, 233n)!;
+    expect(sq.txs).toBe(1);
+    const minOut = (sq.out * 9_800n) / 10_000n; // 2% slippage
+    const signerPlan = planOrder(pools, 'sell', sellSizes(coins, 233n).filter(x => x > 0n))!;
+    expect(signerPlan.expected).toBeGreaterThanOrEqual(minOut);
+    // The old split (2.33% of EVERY coin, a miner fee each) could not meet the old one-fee quote's floor.
+    const oldPlan = planOrder(pools, 'sell', coins.map(c => (c * 233n) / 10_000n))!;
+    expect(oldPlan.expected).toBeLessThan((quote(pools, 'sell', sq.tokens).out * 9_800n) / 10_000n);
+  });
+
+  it('/sell quotes the signer plan, so /confirm sends a floor the signer can meet', async () => {
+    const coins = [30_000n, 80_000n, 100_000n, 5_000n];
+    const { deps, signer } = makeDeps({ vaultCoins: async () => coins.map((a, i) => ({ txid: String(i + 1).padStart(2, '0').repeat(32), vout: 0, satoshis: 1_000n, confirmations: 1, token: { category: TEST, amount: a } })) });
+    expect(await cmd(deps, 'sell', 'TEST 2.33%')).toContain('Send /confirm');
+    await cmd(deps, 'confirm');
+    const req = signer.trade.mock.calls[0][0];
+    const plan = planOrder([pool(5_200_000n, 1_000_000n)], 'sell', sellSizes(coins, BigInt(req.amount)).filter(x => x > 0n))!;
+    expect(plan.expected).toBeGreaterThanOrEqual(BigInt(req.minOut));
+  });
+
+  it('refuses a sell too small to cover the network fee', async () => {
+    const { deps, signer } = makeDeps({ vaultCoins: async () => [{ txid: '11'.repeat(32), vout: 0, satoshis: 1_000n, confirmations: 1, token: { category: TEST, amount: 300n } }] });
+    expect(await cmd(deps, 'sell', 'TEST 50%')).toContain('would not cover the network fee');
+    expect(signer.trade).not.toHaveBeenCalled();
   });
 });

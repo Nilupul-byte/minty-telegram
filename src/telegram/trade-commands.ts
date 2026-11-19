@@ -15,7 +15,7 @@
 //   /orders, /cancel <id|all>
 import type { Pool } from '../vault/vendor/pools.js';
 import type { Wallet } from '../vault/wallet-record.js';
-import type { ChainCoin, TokenInfo } from '../vault/market.js';
+import { sellQuote, type ChainCoin, type TokenInfo } from '../vault/market.js';
 import type { SignerClient } from '../vault/signer-client.js';
 import type { TradeRequest, TradeResult } from '../signer/policy.js';
 import type { TelegramOrderRow } from '../db/index.js';
@@ -74,9 +74,9 @@ const pending = new Map<number, Pending>();
 
 const label = (book: TokenBook, c: string) => book.list.find(t => t.category === c)?.name ?? shortCat(c);
 
-function holdingOf(coins: ChainCoin[], category: string): bigint {
-  // A % sell covers every coin holding the token (each buy makes its own coin).
-  return coins.filter(c => c.token?.category === category && !c.token.nft).reduce((t, c) => t + c.token!.amount, 0n);
+/** Token amounts of every (fungible) coin of `category` in the wallet: a % sell is sized on all of them. */
+export function tokenCoins(coins: ChainCoin[], category: string): bigint[] {
+  return coins.filter(c => c.token?.category === category && !c.token.nft).map(c => c.token!.amount);
 }
 
 function applySlip(x: bigint, bps: number): bigint {
@@ -167,15 +167,18 @@ Send /confirm within 2 minutes to buy.`;
     const bps = parsePercent(a[1]);
     if (!bps) return `Usage: /sell <token> <percent>%, e.g. /sell TEST 25% (max ${maxSellPct}% per trade)`;
     if (bps > params.maxSellBps) return `Your vault sells at most ${maxSellPct}% of a holding per trade. Try /sell ${a[0]} ${maxSellPct}%`;
-    const held = holdingOf(await deps.vaultCoins(ctx.vault), t.category);
+    const coins = tokenCoins(await deps.vaultCoins(ctx.vault), t.category);
+    const held = coins.reduce((s, x) => s + x, 0n);
     if (held === 0n) return `Your vault holds no ${t.label}.`;
-    const tokens = (held * bps) / 10000n;
-    if (tokens === 0n) return 'That rounds to zero tokens.';
-    const q = deps.quote(p.pools ?? p.pool, 'sell', tokens);
-    const minOut = applySlip(q.out, DEFAULT_SLIPPAGE_BPS);
+    // Quote exactly what the signer will plan (same coin split, a miner fee per tx).
+    const sq = sellQuote(p.pools ?? p.pool, coins, bps, params.maxSellBps);
+    if (!sq) return 'That rounds to zero tokens.';
+    const { tokens, display: q } = sq;
+    if (sq.out <= 0n) return `Selling ${fmtInt(tokens)} ${t.label} would not cover the network fee. Try a bigger amount.`;
+    const minOut = applySlip(sq.out, DEFAULT_SLIPPAGE_BPS);
     pending.set(ctx.userId, { req: { vault: json, side: 'sell', category: t.category, amount: bps.toString(), amountKind: 'bps', minOut: minOut.toString() }, expires: now + CONFIRM_TTL_MS });
-    return `Quote: sell ${fmtInt(tokens)} of your ${fmtInt(held)} ${t.label} -> about ${fmtBch(q.out)} (at least ${fmtBch(minOut)}, 2% slippage).
-Price ${fmtPrice(q.priceBefore)} -> ${fmtPrice(q.priceAfter)}. Route: ${q.venue ?? 'Cauldron'}.${q.fee ? ` After Minty's 1% fee (${fmtInt(q.fee)} sats).` : ''}
+    return `Quote: sell ${fmtInt(tokens)} of your ${fmtInt(held)} ${t.label} -> about ${fmtBch(sq.out)} (at least ${fmtBch(minOut)}, 2% slippage).
+Price ${fmtPrice(q.priceBefore)} -> ${fmtPrice(q.priceAfter)}. Route: ${q.venue ?? 'Cauldron'}.${q.fee ? ` After Minty's 1% fee (${fmtInt(q.fee)} sats)` : ''}${sq.txs > 1 ? ` and network fees (${sq.txs} transactions, one per coin)` : ' and the network fee'}.
 
 Send /confirm within 2 minutes to sell.`;
   }
@@ -272,7 +275,7 @@ export function orderLine(book: TokenBook, o: TelegramOrderRow): string {
  * Decides whether a triggered order can go now, and with what minimum output.
  * Returns null when the trade would fill worse than the order allows (keep it open).
  */
-export function orderMinOut(o: TelegramOrderRow, pool: Pool | Pool[], quote: TradeDeps['quote'], heldTokens: bigint): { req: Omit<TradeRequest, 'vault'>; expectedOut: bigint } | { skip: string } {
+export function orderMinOut(o: TelegramOrderRow, pool: Pool | Pool[], quote: TradeDeps['quote'], heldCoins: bigint[], maxSellBps: bigint = 10_000n): { req: Omit<TradeRequest, 'vault'>; expectedOut: bigint } | { skip: string } {
   if (o.side === 'buy') {
     const sats = BigInt(o.amount);
     const q = quote(pool, 'buy', sats);
@@ -282,9 +285,12 @@ export function orderMinOut(o: TelegramOrderRow, pool: Pool | Pool[], quote: Tra
     if (q.out < minOut) return { skip: 'price impact too high at this size, waiting' };
     return { req: { side: 'buy', category: o.category, amount: o.amount, minOut: minOut.toString() }, expectedOut: q.out };
   }
-  const tokens = (heldTokens * BigInt(o.amount)) / 10000n;
-  if (tokens === 0n) return { skip: 'no tokens to sell' };
-  const q = quote(pool, 'sell', tokens);
+  // Sized and priced exactly as the signer plans it (coin split, a miner fee per tx).
+  const sq = sellQuote(pool, heldCoins, BigInt(o.amount), maxSellBps);
+  if (!sq) return { skip: 'no tokens to sell' };
+  const { tokens } = sq;
+  const q = { out: sq.out };
+  if (q.out <= 0n) return { skip: 'too small to cover the network fee, waiting' };
   let minOut = applySlip(q.out, o.slippage_bps);
   if (o.direction === 'above') {
     const floor = BigInt(Math.floor(Number(tokens) * o.trigger_price * (1 - o.slippage_bps / 10000)));

@@ -298,3 +298,82 @@ export function quote(pools: Pool | Pool[], side: 'buy' | 'sell', amount: bigint
     priceAfter: side === 'buy' ? Math.max(...after) : Math.min(...after),
   };
 }
+
+// ---------- % sells over several coins (shared by the bot's quotes and the signer) ----------
+
+/**
+ * How a % sell is split over the wallet's coins of one token. The total is
+ * `bps` of ALL coins; it is filled from the largest coin first (fewest
+ * transactions: one tx per coin used, each with its own miner fee), and each
+ * coin stays within the vault's per-trade cap (`maxSellBps` of that coin).
+ * Returns one size per coin, aligned with `coinAmounts` (0 = coin not used).
+ */
+export function sellSizes(coinAmounts: bigint[], bps: bigint, maxSellBps: bigint = 10_000n): bigint[] {
+  const total = coinAmounts.reduce((t, x) => t + x, 0n);
+  let left = (total * bps) / 10_000n;
+  const sizes = coinAmounts.map(() => 0n);
+  const order = coinAmounts.map((a, i) => ({ a, i })).sort((x, y) => (y.a > x.a ? 1 : y.a < x.a ? -1 : x.i - y.i));
+  for (const { a, i } of order) {
+    if (left <= 0n) break;
+    const cap = maxSellBps >= 10_000n ? a : (a * maxSellBps) / 10_000n;
+    const take = left < cap ? left : cap;
+    sizes[i] = take;
+    left -= take;
+  }
+  return sizes;
+}
+
+/** Pool key used by the plan (a pool coin's outpoint). */
+export const poolKey = (p: Pool) => `${p.utxo.txid}:${p.utxo.vout}`;
+
+export interface PlannedTx { coinIndex: number; legs: Array<{ poolKey: string; amount: bigint; cost: bigint }>; cost: bigint; expected: bigint }
+
+/**
+ * Plans a whole order before anything is sent. A buy is one atomic tx; a sell
+ * is one atomic tx per wallet coin (only one wallet coin can trade per tx).
+ * Each tx is routed on SIMULATED pool states (earlier txs move the pools), so
+ * its expected output is what it will really get: for sells, net of Minty's
+ * fee and an estimated miner fee per tx. The signer checks its floor against
+ * this, so quotes must use it too.
+ */
+export function planOrder(pools: Pool[], side: 'buy' | 'sell', sizes: bigint[], feeBps: bigint = platformFeeBps()): { txs: PlannedTx[]; expected: bigint } | null {
+  const sim = new Map(pools.map(p => [poolKey(p), p]));
+  const txs: PlannedTx[] = [];
+  for (const [coinIndex, size] of sizes.entries()) {
+    const keyOf = new Map([...sim].map(([k, p]) => [p, k]));
+    const route = bestRoute([...sim.values()], side, size, { legCost: LEG_COST });
+    if (!route) return null;
+    const legs = [];
+    for (const l of route.legs) {
+      const key = keyOf.get(l.pool)!;
+      const p = l.pool, t = p.utxo.token!;
+      const q = side === 'buy'
+        ? { sats: p.utxo.satoshis + l.amount, tokens: t.amount - l.out }
+        : { sats: p.utxo.satoshis - (l.out + l.protocolFee), tokens: t.amount + l.amount };
+      sim.set(key, { ...p, utxo: { ...p.utxo, satoshis: q.sats, token: { ...t, amount: q.tokens } } });
+      legs.push({ poolKey: key, amount: l.amount, cost: l.cost });
+    }
+    const gross = route.legs.reduce((t, l) => t + l.out, 0n);
+    const cost = legs.reduce((t, l) => t + l.cost, 0n);
+    const feeBase = side === 'buy' ? route.legs.reduce((t, l) => t + l.amount, 0n) : route.legs.reduce((t, l) => t + l.out + l.protocolFee, 0n);
+    const raw = (feeBase * feeBps) / 10_000n;
+    const fee = raw >= 546n ? raw : 0n;
+    txs.push({ coinIndex, legs, cost: cost + fee, expected: side === 'buy' ? gross : gross - fee - SELL_FEE_EST - LEG_COST * BigInt(legs.length - 1) });
+  }
+  return { txs, expected: txs.reduce((t, x) => t + x.expected, 0n) };
+}
+
+/**
+ * Quote for a % sell exactly as the signer will plan it: same coin split, one
+ * miner fee per tx. `out` is what the wallet should receive; apply slippage to
+ * it for minOut. `display` is the single-route quote for prices and venue.
+ */
+export function sellQuote(pools: Pool | Pool[], coinAmounts: bigint[], bps: bigint, maxSellBps: bigint = 10_000n, feeBps: bigint = platformFeeBps()): { tokens: bigint; out: bigint; txs: number; display: Quote } | null {
+  const list = Array.isArray(pools) ? pools : [pools];
+  const sizes = sellSizes(coinAmounts, bps, maxSellBps).filter(s => s > 0n);
+  const tokens = sizes.reduce((t, s) => t + s, 0n);
+  if (tokens === 0n) return null;
+  const plan = planOrder(list, 'sell', sizes, feeBps);
+  if (!plan) return null;
+  return { tokens, out: plan.expected, txs: plan.txs.length, display: quote(list, 'sell', tokens, feeBps) };
+}

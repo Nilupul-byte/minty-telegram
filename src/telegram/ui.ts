@@ -19,7 +19,8 @@ import type { TelegramWalletRow, TelegramUserSettings, TelegramOrderRow } from '
 import type { Wallet, WalletJson } from '../vault/wallet-record.js';
 import type { VaultBalance, AddressCheck } from '../vault/service.js';
 import type { TradeDeps } from './trade-commands.js';
-import { DEFAULT_SLIPPAGE_BPS, STOP_SLIPPAGE_BPS, ORDER_TTL_DAYS, MAX_OPEN_ORDERS, explainFailure, orderLine } from './trade-commands.js';
+import { DEFAULT_SLIPPAGE_BPS, STOP_SLIPPAGE_BPS, ORDER_TTL_DAYS, MAX_OPEN_ORDERS, explainFailure, orderLine, tokenCoins } from './trade-commands.js';
+import { sellQuote } from '../vault/market.js';
 import type { TradeRequest } from '../signer/policy.js';
 import { CUSTOM_CHOICES, DEFAULT_GUARDRAILS, WALLET_NOUN, validateGuardrails, type Guardrails } from '../vault/presets.js';
 import { fmtInt, fmtPrice, parseBchAmount, parsePercent, SATS_PER_BCH } from './trade-parse.js';
@@ -556,13 +557,12 @@ async function marketTrade(d: UiDeps, userId: number, side: 'buy' | 'sell', amou
     req = { vault: v.json, side, category, amount: amount.toString(), minOut: ((q.out * BigInt(10_000 - slip)) / 10_000n).toString() };
   } else {
     if (amount > v.params.maxSellBps) return `${w.label} sells at most ${Number(v.params.maxSellBps) / 100}% per trade.`;
-    // A % sell covers every coin holding the token (same rule as the signer).
-    const coinsOf = (await d.trade.vaultCoins(v)).filter(c => c.token?.category === category && !c.token.nft).map(c => c.token!.amount);
-    const held = coinsOf.reduce((t, x) => t + x, 0n);
-    const tokens = (held * amount) / 10_000n;
-    if (tokens === 0n) return `${w.label} holds none of this token.`;
-    const q = d.trade.quote(p.pools ?? p.pool, 'sell', tokens);
-    req = { vault: v.json, side, category, amount: amount.toString(), amountKind: 'bps', minOut: ((q.out * BigInt(10_000 - slip)) / 10_000n).toString() };
+    // A % sell covers every coin holding the token; quote it exactly as the signer plans it
+    // (same coin split, a miner fee per tx), or a small sell fails its own slippage floor.
+    const sq = sellQuote(p.pools ?? p.pool, tokenCoins(await d.trade.vaultCoins(v), category), amount, v.params.maxSellBps);
+    if (!sq) return `${w.label} holds none of this token.`;
+    if (sq.out <= 0n) return `Selling ${fmtInt(sq.tokens)} would not cover the network fee. Try a bigger %.`;
+    req = { vault: v.json, side, category, amount: amount.toString(), amountKind: 'bps', minOut: ((sq.out * BigInt(10_000 - slip)) / 10_000n).toString() };
   }
   const r = await d.trade.signer.trade(req);
   if (!r.ok) return `❌ Not traded: ${esc(explainFailure(r))}`;

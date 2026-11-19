@@ -9,7 +9,7 @@
 import type { TelegramOrderRow } from '../db/index.js';
 import type { TradeResult } from '../signer/policy.js';
 import {
-  explainFailure, orderLine, orderMinOut, tradeDoneText, triggered, type TradeDeps, type UserVault,
+  explainFailure, orderLine, orderMinOut, tokenCoins, tradeDoneText, triggered, type TradeDeps, type UserVault,
 } from './trade-commands.js';
 
 // 'budget': the on-chain window resets, so the order waits instead of failing.
@@ -77,13 +77,9 @@ export async function runOrderTick(d: WatcherDeps): Promise<{ checked: number; f
       continue;
     }
 
-    let held = 0n;
-    if (o.side === 'sell') {
-      const coins = await d.vaultCoins(vault);
-      // All coins of the token: the signer sells this % of every one of them.
-      held = coins.filter(c => c.token?.category === o.category && !c.token.nft).reduce((t, c) => t + c.token!.amount, 0n);
-    }
-    const plan = orderMinOut(o, p.pools ?? p.pool, d.quote, held);
+    // A % sell is sized on ALL coins of the token (what the signer sells).
+    const held = o.side === 'sell' ? tokenCoins(await d.vaultCoins(vault), o.category) : [];
+    const plan = orderMinOut(o, p.pools ?? p.pool, d.quote, held, vault.params.maxSellBps);
     if ('skip' in plan) {
       if (plan.skip === 'no tokens to sell') {
         d.update(o.id, { status: 'failed', note: plan.skip });
