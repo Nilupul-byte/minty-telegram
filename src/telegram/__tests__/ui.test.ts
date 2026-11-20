@@ -12,6 +12,8 @@ import type { TelegramOrderRow, TelegramUserSettings, TelegramWalletRow } from '
 import type { TgCallbackQuery, TgMessage } from '../types.js';
 import type { TradeRequest } from '../../signer/policy.js';
 import type { Pool } from '../../vault/vendor/pools.js';
+import { MAINNET_ACK } from '../../network.js';
+import { parseWithdrawAddress } from '../../vault/service.js';
 
 const TEST = '6e250a6e9eabb23216cfebbd93925f82871bfa6273c949f3e4a3d8c1e34c12a6';
 const ADDR = 'bchtest:qr5kkjhgwxn3vgemy2wt8hvqup76qckycsqqnj562x';
@@ -116,7 +118,31 @@ describe('home and wallet creation', () => {
     const w = world();
     await cmd(w.d, 'start');
     expect(w.sent[0].html).toContain('Smart Wallet');
+    expect(w.sent[0].html).toContain('chipnet test');
+    expect(w.sent[0].html).toContain('Test coins only');
     expect(JSON.stringify(w.sent[0].keyboard)).toContain('w:n');
+  });
+
+  it('on mainnet: BCH labels, a risk note, bitcoincash addresses', async () => {
+    vi.stubEnv('VAULT_NETWORK', 'mainnet');
+    vi.stubEnv('MINTY_MAINNET_ACK', MAINNET_ACK);
+    try {
+      const w = world();
+      w.d.vault.parseAddress = a => parseWithdrawAddress(a, 'mainnet');
+      await cmd(w.d, 'start');
+      expect(w.sent[0].html).toContain('Bitcoin Cash');
+      expect(w.sent[0].html).toContain('external audit');
+      expect(w.sent[0].html).not.toMatch(/tBCH|chipnet|Test coins/);
+      await tap(w.d, 'w:n');
+      await tap(w.d, 'w:nd');
+      await tap(w.d, 'w:e');
+      expect(JSON.stringify(w.sent.at(-1))).toContain('bitcoincash:...');
+      expect(await say(w.d, ADDR)).toBe(true); // a chipnet address is refused on mainnet
+      expect(w.sent.at(-2)?.html).toContain("That's a chipnet address");
+      expect(w.created).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('⚡ Default: choose, enter address, wallet created with default guardrails + rescue file', async () => {

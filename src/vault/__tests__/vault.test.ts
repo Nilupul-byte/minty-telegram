@@ -6,8 +6,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decodeCashAddress, encodeCashAddress } from '@bitauth/libauth';
 import { readVaultConfig, parseWithdrawAddress, VaultService } from '../service.js';
+import { MAINNET_ACK } from '../../network.js';
 import { parseWallet } from '../wallet-record.js';
-import { paramsToJson, type WalletParams } from '../vendor/wallet.js';
+import { encodeState, paramsToJson, type WalletParams } from '../vendor/wallet.js';
 import { allowlistRoot } from '../vendor/allowlist.js';
 import { handleVaultCommand, VAULT_TEXT, type VaultOps, type VaultStore } from '../../telegram/vault-commands.js';
 import type { TelegramVaultRow } from '../../db/index.js';
@@ -38,8 +39,12 @@ describe('readVaultConfig', () => {
   it('is off unless enabled', () => {
     expect(readVaultConfig({ ...ENV, VAULT_ENABLED: 'false' })).toBeNull();
   });
-  it('refuses mainnet (draft contract)', () => {
+  it('refuses mainnet without the acknowledgement (draft contract)', () => {
     expect(readVaultConfig({ ...ENV, VAULT_NETWORK: 'mainnet' })).toBeNull();
+    expect(readVaultConfig({ ...ENV, VAULT_NETWORK: 'mainnet', MINTY_MAINNET_ACK: 'yes' })).toBeNull();
+  });
+  it('accepts mainnet with the acknowledgement', () => {
+    expect(readVaultConfig({ ...ENV, VAULT_NETWORK: 'mainnet', MINTY_MAINNET_ACK: MAINNET_ACK })).toMatchObject({ network: 'mainnet' });
   });
   it('refuses a bad allowlist', () => {
     expect(readVaultConfig({ ...ENV, VAULT_ALLOWLIST: 'nothex' })).toBeNull();
@@ -57,6 +62,38 @@ describe('parseWithdrawAddress', () => {
   it('flags mainnet and garbage', () => {
     expect(parseWithdrawAddress(MAINNET_ADDR)).toEqual({ ok: false, reason: 'mainnet' });
     expect(parseWithdrawAddress('bchtest:nope')).toEqual({ ok: false, reason: 'invalid' });
+  });
+  it('on mainnet: accepts bitcoincash (bare too), flags chipnet', () => {
+    expect(parseWithdrawAddress(MAINNET_ADDR, 'mainnet').ok).toBe(true);
+    expect(parseWithdrawAddress(MAINNET_ADDR.slice('bitcoincash:'.length), 'mainnet').ok).toBe(true);
+    expect(parseWithdrawAddress(TEST_ADDR, 'mainnet')).toEqual({ ok: false, reason: 'chipnet' });
+    expect(parseWithdrawAddress(TEST_ADDR.slice('bchtest:'.length), 'mainnet')).toEqual({ ok: false, reason: 'invalid' });
+  });
+});
+
+describe('VaultService.budget (chain clock)', () => {
+  it('judges the window on MTP - 1, not wall time, and reports the reset in wall time', async () => {
+    const svc = new VaultService(readVaultConfig(ENV)!);
+    const p = { ...walletFor(new Uint8Array(25)), maxLossPerWindowSats: 5_000_000n, windowSeconds: 86_400n };
+    const wall = Math.floor(Date.now() / 1000);
+    const lag = 3_600; // mainnet: MTP ~1 h behind
+    const mtp = wall - lag;
+    // Window started 24 h + 10 min ago in wall terms: over by wall time, NOT yet by the chain clock.
+    const start = BigInt(mtp - 86_400 + 600);
+    const commitment = encodeState({ start, spent: 4_000_000n, count: 3n });
+    const prov = svc.provider as unknown as Record<string, unknown>;
+    prov.getUtxos = async () => [{ txid: '00'.repeat(32), vout: 0, satoshis: 1000n, token: { category: p.stateCategory, amount: 0n, nft: { capability: 'mutable', commitment } } }];
+    prov.getBlockHeight = async () => 100;
+    prov.performRequest = async (m: string) => {
+      if (m !== 'blockchain.block.header') throw new Error(m);
+      const h = new Uint8Array(80); new DataView(h.buffer).setUint32(68, mtp, true);
+      return Buffer.from(h).toString('hex');
+    };
+    const b = await svc.budget(parseWallet(paramsToJson(p)));
+    expect(b?.sats).toBe(1_000_000n); // still the old window: 1 of 5 left
+    expect(b?.trades).toBe(p.maxTradesPerWindow - 3n);
+    expect(Number(b!.resetsAt) - wall).toBeGreaterThan(590);   // ~10 min from now, wall time
+    expect(Number(b!.resetsAt) - wall).toBeLessThan(620);
   });
 });
 
@@ -87,7 +124,7 @@ describe('vault commands', () => {
 
   it('rejects mainnet and invalid addresses', async () => {
     const { ops, store, rows } = setup();
-    expect((await handleVaultCommand(ops, store, { userId: 1, command: 'vault', args: MAINNET_ADDR })).text).toBe(VAULT_TEXT.mainnetAddress);
+    expect((await handleVaultCommand(ops, store, { userId: 1, command: 'vault', args: MAINNET_ADDR })).text).toBe(VAULT_TEXT.wrongNetworkAddress);
     expect((await handleVaultCommand(ops, store, { userId: 1, command: 'vault', args: 'hello' })).text).toBe(VAULT_TEXT.badAddress);
     expect(rows.size).toBe(0);
   });

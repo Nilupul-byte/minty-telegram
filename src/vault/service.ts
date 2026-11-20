@@ -1,17 +1,19 @@
-// Smart Wallet access for the bot. Chipnet only for now: the contract is a
-// draft (not audited), so a mainnet network is refused here.
+// Smart Wallet access for the bot. Chipnet by default; mainnet only with the
+// explicit acknowledgement in src/network.ts (the contract is an unaudited draft).
 //
 // Nothing in this file holds a private key: balance and budget are reads, and
 // withdraw() is keyless (the covenant only lets funds go to the owner's
 // address). Wallets are created by the signer (it mints the state NFT).
 import type { ElectrumNetworkProvider, Utxo } from 'cashscript';
 import { SteadyElectrumProvider } from './electrum.js';
+import { medianTimePastOf } from './market.js';
 import { cashAddressToLockingBytecode, decodeCashAddress } from '@bitauth/libauth';
 import { budgetLeft, buildWithdraw, walletContracts, decodeState } from './vendor/wallet.js';
 import { fundContract, parseWallet, type Wallet, type WalletJson } from './wallet-record.js';
+import { netInfo, parseNetwork, type Network } from '../network.js';
 
 export interface VaultConfig {
-  network: 'chipnet';
+  network: Network;
   allowlist: string[];
   electrumHost?: string;
 }
@@ -19,8 +21,9 @@ export interface VaultConfig {
 /** Reads VAULT_* env. Returns null (vault commands off) unless fully and safely configured. */
 export function readVaultConfig(env: NodeJS.ProcessEnv = process.env): VaultConfig | null {
   if (env.VAULT_ENABLED !== 'true') return null;
-  if (env.VAULT_NETWORK !== 'chipnet') {
-    console.warn('[vault] VAULT_NETWORK must be "chipnet" (draft contract, mainnet refused). Vault commands off.');
+  const net = parseNetwork(env.VAULT_NETWORK, env.MINTY_MAINNET_ACK);
+  if (!net.ok) {
+    console.warn(`[vault] VAULT_NETWORK: ${net.error}. Vault commands off.`);
     return null;
   }
   const allowlist = (env.VAULT_ALLOWLIST ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
@@ -28,21 +31,27 @@ export function readVaultConfig(env: NodeJS.ProcessEnv = process.env): VaultConf
     console.warn('[vault] VAULT_ALLOWLIST must be comma-separated 64-hex token categories. Vault commands off.');
     return null;
   }
-  return { network: 'chipnet', allowlist, electrumHost: env.VAULT_ELECTRUM_HOST || undefined };
+  return { network: net.network, allowlist, electrumHost: env.VAULT_ELECTRUM_HOST || undefined };
 }
 
 export type AddressCheck = { ok: true; lockingBytecode: Uint8Array } | { ok: false; reason: string };
 
-/** The user's withdrawal address. Must be a chipnet address (bchtest:) the user controls. */
-export function parseWithdrawAddress(input: string): AddressCheck {
+/**
+ * The user's withdrawal address, on this process's network (bchtest: on
+ * chipnet, bitcoincash: on mainnet). A bare address gets the network's prefix.
+ * reason 'mainnet' / 'chipnet' = a valid address of the OTHER network.
+ */
+export function parseWithdrawAddress(input: string, network: Network = 'chipnet'): AddressCheck {
   const addr = input.trim();
-  const withPrefix = addr.includes(':') ? addr : `bchtest:${addr}`;
+  const prefix = netInfo(network).prefix;
+  const other: Network = network === 'chipnet' ? 'mainnet' : 'chipnet';
+  const withPrefix = addr.includes(':') ? addr : `${prefix}:${addr}`;
   const decoded = decodeCashAddress(withPrefix);
   if (typeof decoded === 'string') {
-    if (addr.toLowerCase().startsWith('bitcoincash:')) return { ok: false, reason: 'mainnet' };
+    if (addr.toLowerCase().startsWith(`${netInfo(other).prefix}:`)) return { ok: false, reason: other };
     return { ok: false, reason: 'invalid' };
   }
-  if (decoded.prefix !== 'bchtest') return { ok: false, reason: decoded.prefix === 'bitcoincash' ? 'mainnet' : 'invalid' };
+  if (decoded.prefix !== prefix) return { ok: false, reason: decoded.prefix === netInfo(other).prefix ? other : 'invalid' };
   const lb = cashAddressToLockingBytecode(withPrefix);
   if (typeof lb === 'string') return { ok: false, reason: 'invalid' };
   return { ok: true, lockingBytecode: lb.bytecode };
@@ -107,12 +116,29 @@ export class VaultService {
     return { ...s, maxFee: v.params.maxWithdrawFee * BigInt(utxos.length) };
   }
 
-  /** What's left of the on-chain trading budget right now (reads the state NFT). */
+  private mtpCache: { at: number; mtp: number } | null = null;
+
+  /** The clock the next trade's locktime will use (MTP - 1), cached 30 s. */
+  private async chainNow(): Promise<number> {
+    if (!this.mtpCache || Date.now() - this.mtpCache.at > 30_000) this.mtpCache = { at: Date.now(), mtp: await medianTimePastOf(this.provider) };
+    return this.mtpCache.mtp - 1;
+  }
+
+  /**
+   * What's left of the on-chain trading budget right now (reads the state NFT).
+   * Judged on the chain clock the contract uses (MTP - 1), not wall time: on
+   * mainnet MTP lags ~1 h, so a wall-clock check would show the budget as reset
+   * up to an hour before the contract allows it. resetsAt is converted back to
+   * an estimated wall time (chain reset time + the current lag).
+   */
   async budget(v: Wallet): Promise<{ sats: bigint; trades: bigint; resetsAt: bigint | null } | null> {
     const { state } = walletContracts(v.params, this.provider);
     const st = (await state.getUtxos()).find(u => u.token?.category === v.params.stateCategory && u.token.nft);
     if (!st) return null;
-    return budgetLeft(decodeState(st.token!.nft!.commitment), BigInt(Math.floor(Date.now() / 1000)), v.params);
+    const wall = Math.floor(Date.now() / 1000);
+    const chain = await this.chainNow().catch(() => wall); // node unreachable: wall time, slightly optimistic
+    const b = budgetLeft(decodeState(st.token!.nft!.commitment), BigInt(chain), v.params);
+    return { ...b, resetsAt: b.resetsAt === null ? null : b.resetsAt + BigInt(Math.max(0, wall - chain)) };
   }
 
   /** Sweeps the whole wallet to the owner's address, 20 inputs per tx. Keyless. Returns txids. */

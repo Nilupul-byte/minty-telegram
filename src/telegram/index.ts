@@ -84,7 +84,8 @@ export async function initTelegram(): Promise<void> {
   console.log(`[telegram] Webhook on ${TELEGRAM_WEBHOOK_PATH}${b ? ` as @${b.username}` : ' (bot identity not loaded yet)'}${dry ? ' — DRY RUN' : ''}`);
 }
 
-// Vault commands are on only when VAULT_* env is complete and chipnet (see
+// Vault commands are on only when VAULT_* env is complete and the network is
+// chipnet, or mainnet with the explicit acknowledgement (see
 // src/vault/service.ts). Built once: the Electrum provider is reused.
 const vaultConfig = readVaultConfig();
 const vaultService = vaultConfig ? new VaultService(vaultConfig) : null;
@@ -100,7 +101,7 @@ const tokenBook: TokenBook = (() => {
   return { list: (vaultConfig?.allowlist ?? []).map(c => ({ category: c, name: names.get(c) ?? null })) };
 })();
 
-const market = vaultConfig ? new Market({ network: 'chipnet', electrumHost: vaultConfig.electrumHost, extraPools: process.env.VAULT_EXTRA_POOLS }) : null;
+const market = vaultConfig ? new Market({ network: vaultConfig.network, electrumHost: vaultConfig.electrumHost, extraPools: process.env.VAULT_EXTRA_POOLS }) : null;
 const signer = signerFromEnv();
 // Q&A is answered by Minty's backend (persona lives in the Minty repo).
 const askMinty = mintyAnswerFromEnv();
@@ -131,7 +132,7 @@ export async function handleStatsRequest(pathname: string, res: ServerResponse):
     const height = market ? await market.provider.getBlockHeight().catch(() => null) : null;
     const b = await getBot().catch(() => null);
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=30' });
-    res.end(renderStatsPage(pub, { network: 'chipnet', botUsername: b?.username, blockHeight: height }));
+    res.end(renderStatsPage(pub, { network: vaultConfig?.network ?? 'chipnet', botUsername: b?.username, blockHeight: height }));
   }
   return true;
 }
@@ -178,7 +179,7 @@ function uiDeps(dry: boolean): UiDeps | undefined {
       parse: j => parseWallet(j),
       toJson: v => s.toJson(v),
       address: v => s.addresses(v).address,
-      parseAddress: parseWithdrawAddress,
+      parseAddress: a => parseWithdrawAddress(a, s.network),
       balance: v => s.balance(v),
       budget: v => s.budget(v),
       withdrawAll: v => s.withdrawAll(v),
@@ -219,7 +220,7 @@ function vaultDeps(): HandlerDeps['vault'] {
   return {
     ops: {
       network: s.network,
-      parseAddress: parseWithdrawAddress,
+      parseAddress: a => parseWithdrawAddress(a, s.network),
       // Wallets are minted by the signer (it pays for the state NFT).
       newVault: async lb => {
         if (!signer?.newVault) throw new Error('wallet creation needs the signer (SIGNER_URL)');

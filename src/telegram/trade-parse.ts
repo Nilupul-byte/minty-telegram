@@ -1,8 +1,9 @@
+import { net } from '../network.js';
 // Pure parsing/formatting for the trading commands (unit-tested).
 
 export const SATS_PER_BCH = 100_000_000n;
 
-/** "0.005" (tBCH), "0.005bch", "50000sats" -> sats. Null if invalid or not positive. */
+/** "0.005" (BCH or tBCH), "0.005bch", "50000sats" -> sats. Null if invalid or not positive. */
 export function parseBchAmount(s: string | undefined): bigint | null {
   if (!s) return null;
   const t = s.trim().toLowerCase();
@@ -65,7 +66,7 @@ export function fmtBch(sats: bigint): string {
   const neg = sats < 0n;
   const a = neg ? -sats : sats;
   const s = `${a / SATS_PER_BCH}.${(a % SATS_PER_BCH).toString().padStart(8, '0')}`.replace(/0+$/, '').replace(/\.$/, '');
-  return `${neg ? '-' : ''}${s} tBCH`;
+  return `${neg ? '-' : ''}${s} ${net().unit}`;
 }
 
 export function fmtInt(n: bigint): string {

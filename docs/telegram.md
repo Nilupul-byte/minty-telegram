@@ -49,6 +49,15 @@ cashtag limits, example tweets); `src/ai/telegram-reply.ts` builds a Telegram on
   and no silent send failures. `sanitizeOutput()` still strips URLs, Markdown and bot-command text.
 - **Prompt injection:** the model has no tools; its only output is text. System prompt is server-side.
 
+## Mainnet (branch feat/mainnet)
+
+One process = one network. `src/network.ts` holds the gate and the labels:
+- The signer (`SIGNER_NETWORK`) and the bot (`VAULT_NETWORK`) run on mainnet only when the variable is `mainnet` AND `MINTY_MAINNET_ACK=unaudited-contracts-real-money`. Anything else: the signer exits, the bot turns Smart Wallets off.
+- `net()` gives the coin label (tBCH/BCH), address prefix (bchtest/bitcoincash), explorer and the welcome-screen risk note. Withdrawal addresses must be on the bot's network (`parseWithdrawAddress(addr, network)`); the signer refuses a fee address of the wrong network.
+- Mainnet pool discovery scans the chain (every Cauldron + Guanaco script) on top of Cauldron's mainnet indexer; `VAULT_EXTRA_POOLS` isn't needed there.
+- Secrets: `npx tsx scripts/mainnet-secrets.ts` writes `.env.signer.mainnet` + `.env.mainnet` (git-ignored, mode 600, never overwritten) and prints the operator address to fund. Back up `SIGNER_MASTER_SECRET` offline.
+- Deploy: a separate Railway project (own signer, bot, volumes, answer service) so chipnet keeps running. New bot token from @BotFather.
+
 ## Going live
 
 1. BotFather: create the bot, `/setprivacy` → Disable (needed for @mentions, see above), `/setjoingroups` as wanted.

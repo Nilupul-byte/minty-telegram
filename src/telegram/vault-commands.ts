@@ -1,10 +1,10 @@
-// Telegram vault commands (DM only, chipnet test phase). Plain code, never the
+// Telegram vault commands (DM only; chipnet or mainnet). Plain code, never the
 // LLM. None of these hold a key: create is math, balance is a read, withdraw is
 // the keyless covenant path that can only pay the user's own address.
 //
-//   /vault <bchtest:address>   create your vault (once; the address is permanent)
+//   /vault <address>           create your vault (once; the address is permanent)
 //   /vault                     show your vault
-//   /deposit                   where to send tBCH
+//   /deposit                   where to send BCH
 //   /balance                   what's in the vault
 //   /withdraw                  preview; /withdraw confirm sends everything home
 //   /tier, /limits             the caps the vault enforces
@@ -12,6 +12,7 @@
 //
 // New wallets are minted by the signer (it pays for the wallet's state NFT).
 // The button UI (ui.ts) is the main interface; these text commands remain.
+import { net } from '../network.js';
 import type { VaultBalance, WithdrawPreview, AddressCheck } from '../vault/service.js';
 import type { Wallet, WalletJson } from '../vault/wallet-record.js';
 import type { TelegramVaultRow } from '../db/index.js';
@@ -45,17 +46,24 @@ export interface VaultReply {
 
 export const VAULT_COMMANDS = new Set(['vault', 'deposit', 'balance', 'withdraw', 'tier', 'limits', 'buy', 'sell']);
 
-const EXPLORER_TX = 'https://chipnet.chaingraph.cash/tx/';
+const EXPLORER_TX = () => net().explorerTx;
 
 export const VAULT_TEXT = {
-  needVault: `You don't have a vault yet. Create one with your own chipnet address (where withdrawals will always go):
+  get needVault() {
+    return `You don't have a vault yet. Create one with your own ${net().addrNoun} address (where withdrawals will always go):
 
-/vault bchtest:your_address
+/vault ${net().prefix}:your_address
 
-This is a chipnet test with test coins only.`,
-  badAddress: `That isn't a valid chipnet address. Send it like: /vault bchtest:qq...`,
-  mainnetAddress: `That's a mainnet address. The vault is in a chipnet test right now, so use a chipnet (bchtest:) address. Don't send real BCH.`,
-  chainError: `I couldn't reach the chipnet node just now. Try again in a minute.`,
+${net().testCoins ? 'This is a chipnet test with test coins only.' : 'Early release: the vault contracts have not had an external audit yet. Only deposit what you can afford to lose.'}`;
+  },
+  get badAddress() { return `That isn't a valid ${net().addrNoun} address. Send it like: /vault ${net().prefix}:qq...`; },
+  /** A valid address of the other network. */
+  get wrongNetworkAddress() {
+    return net().testCoins
+      ? `That's a mainnet address. The vault is in a chipnet test right now, so use a chipnet (bchtest:) address. Don't send real BCH.`
+      : `That's a chipnet (test network) address. This vault is on Bitcoin Cash mainnet: use a bitcoincash: address.`;
+  },
+  get chainError() { return `I couldn't reach the ${net().network} node just now. Try again in a minute.`; },
   tradingNotLive: `Trading isn't switched on right now (the signing service isn't configured). You can still create a vault, deposit, check the balance and withdraw.`,
   withdrawEmpty: `Your vault is empty, nothing to withdraw.`,
   withdrawTooSmall: `One of the coins in your vault is too small to withdraw on its own after the network fee. Deposit a bit more and try again.`,
@@ -64,7 +72,7 @@ This is a chipnet test with test coins only.`,
 function bch(sats: bigint): string {
   const whole = sats / 100_000_000n;
   const frac = (sats % 100_000_000n).toString().padStart(8, '0');
-  return `${whole}.${frac} tBCH (${sats.toLocaleString('en-US')} sats)`;
+  return `${whole}.${frac} ${net().unit} (${sats.toLocaleString('en-US')} sats)`;
 }
 
 function tokenLines(tokens: VaultBalance['tokens']): string {
@@ -75,7 +83,7 @@ function capsText(v: Wallet, budget: { sats: bigint; trades: bigint; resetsAt: b
   const p = v.params;
   const hours = Number(p.windowSeconds) / 3600;
   const lines = [
-    `Guardrails your Smart Wallet enforces on-chain (chipnet test values):`,
+    `Guardrails your Smart Wallet enforces on-chain${net().testCoins ? ' (chipnet test values)' : ''}:`,
     `- Withdrawals: only to your address, anyone can trigger them, network fee at most ${p.maxWithdrawFee} sats per coin.`,
     `- Per trade: Minty's key can lose at most ${p.maxTradeLossSats.toLocaleString('en-US')} sats of BCH value (price impact + fees).`,
     `- Selling: at most ${Number(p.maxSellBps) / 100}% of a token holding per trade.`,
@@ -102,7 +110,7 @@ export async function handleVaultCommand(
         const b = await ops.balance(params);
         if (b.utxoCount > 0) return { text: `Your vault isn't empty. Withdraw first (/withdraw confirm), wait for it to go through, then /vault reset.` };
         store.remove(ctx.userId);
-        return { text: `Vault forgotten (it was empty). Create a new one with /vault bchtest:your_address` };
+        return { text: `Vault forgotten (it was empty). Create a new one with /vault ${net().prefix}:your_address` };
       }
       if (row && params) {
         const extra = ctx.args ? `\n\nYou already have a vault. Its withdrawal address is permanent (it's part of the vault's address), so I didn't change anything.` : '';
@@ -110,13 +118,13 @@ export async function handleVaultCommand(
       }
       if (!ctx.args) return { text: VAULT_TEXT.needVault };
       const check = ops.parseAddress(ctx.args.split(/\s+/)[0]);
-      if (!check.ok) return { text: check.reason === 'mainnet' ? VAULT_TEXT.mainnetAddress : VAULT_TEXT.badAddress };
+      if (!check.ok) return { text: check.reason === 'mainnet' || check.reason === 'chipnet' ? VAULT_TEXT.wrongNetworkAddress : VAULT_TEXT.badAddress };
 
       const p = await ops.newVault(check.lockingBytecode);
       const { address } = ops.addresses(p);
       const json = ops.toJson(p);
       const typed = ctx.args.split(/\s+/)[0].trim();
-      const withdrawAddress = typed.includes(':') ? typed.toLowerCase() : `bchtest:${typed.toLowerCase()}`;
+      const withdrawAddress = typed.includes(':') ? typed.toLowerCase() : `${net().prefix}:${typed.toLowerCase()}`;
       const created = store.create({
         user_id: ctx.userId, network: ops.network, withdraw_address: withdrawAddress,
         vault_address: address, params_json: JSON.stringify(json),
@@ -139,7 +147,7 @@ Next: /deposit`,
         document: {
           filename: 'vault.json',
           content: JSON.stringify({ network: ops.network, vaultAddress: address, withdrawAddress, ...json }, null, 2),
-          caption: 'Your MintyVault rescue file (chipnet). Nothing secret in it, but keep it.',
+          caption: `Your MintyVault rescue file (${net().network}). Nothing secret in it, but keep it.`,
         },
       };
     }
@@ -154,7 +162,7 @@ Next: /deposit`,
   switch (ctx.command) {
     case 'deposit':
       return {
-        text: `Send chipnet tBCH (test coins only) to your vault:
+        text: `Send ${net().testCoins ? 'chipnet tBCH (test coins only)' : 'BCH'} to your vault:
 ${row.vault_address}
 
 Check it arrived with /balance.`,
@@ -192,7 +200,7 @@ To go ahead: /withdraw confirm`,
         throw err;
       }
       if (txids.length === 0) return { text: VAULT_TEXT.withdrawEmpty };
-      return { text: `Sent to ${row.withdraw_address}.\n${txids.map(t => EXPLORER_TX + t).join('\n')}` };
+      return { text: `Sent to ${row.withdraw_address}.\n${txids.map(t => EXPLORER_TX() + t).join('\n')}` };
     }
 
     case 'tier':

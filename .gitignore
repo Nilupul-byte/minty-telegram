@@ -10,3 +10,6 @@ db/*.db-shm
 *.log
 .DS_Store
 NOTES.md
+.env.*
+!.env.example
+!.env.signer.example

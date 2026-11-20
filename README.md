@@ -25,6 +25,10 @@ npm run telegram:setup             # registers the webhook at MINTY_PUBLIC_BASE_
 
 In the Minty repo, run the answer service with `TELEGRAM_ANSWER_KEY` set to this repo's `MINTY_ANSWER_KEY`. Without it, questions get a short "can't answer right now" reply and trading keeps working.
 
+### Deploy (Railway)
+
+Three services in one project: `signer` (private network only, volume `/data` for its ledger and breaker), `bot` (public domain for the webhook and `/stats`, volume `/data` for its database) and `minty-answer` (Minty repo, start command `npx tsx src/telegram-answer-only.ts`). `npm start` runs `scripts/start.sh`, which starts the signer or the bot from `RAILWAY_SERVICE_NAME` (`MINTY_ROLE` overrides). Set each service's env from `.env.signer.example` / `.env.example` with `SIGNER_HOST=::`, `SIGNER_LEDGER_FILE` / `SIGNER_BREAKER_FILE` / `BOT_DB_PATH` under `/data`, `SIGNER_URL=http://signer.railway.internal:3100`, `MINTY_ANSWER_URL=http://minty-answer.railway.internal:3002`, then `npm run telegram:setup` with the bot's public URL. Never run a second signer with the same keys.
+
 ## Layout
 
 | Path | What |
@@ -43,4 +47,5 @@ In the Minty repo, run the answer service with `TELEGRAM_ANSWER_KEY` set to this
 ```sh
 npm test          # vitest
 npm run typecheck
+# Before a commit: /audit in Claude Code; after a deploy: /audit live (see .claude/skills/audit)
 ```

@@ -29,6 +29,7 @@ import { makeKeyRing } from './keys.js';
 import { Ledger } from './ledger.js';
 import { breakerLimitsFromEnv, CircuitBreaker } from './breaker.js';
 import { checkTradeRequest, DailyCounter, type SignerPolicy, type TradeRequest, type TradeResult } from './policy.js';
+import { netInfo, parseNetwork } from '../network.js';
 
 config({ path: process.env.SIGNER_ENV_FILE ?? '.env.signer' });
 
@@ -38,14 +39,18 @@ function must(name: string): string {
   return v;
 }
 
-if (process.env.SIGNER_NETWORK !== 'chipnet') {
-  console.error('[signer] SIGNER_NETWORK must be "chipnet" (draft vault contract, mainnet refused)');
+// Chipnet by default; mainnet only with MINTY_MAINNET_ACK (see src/network.ts).
+const netCheck = parseNetwork(process.env.SIGNER_NETWORK, process.env.MINTY_MAINNET_ACK);
+if (!netCheck.ok) {
+  console.error(`[signer] SIGNER_NETWORK: ${netCheck.error}`);
   process.exit(1);
 }
+const NETWORK = netCheck.network;
+const NET = netInfo(NETWORK);
 // Operator key: only pays for wallet creation (it is never a wallet's trading key).
 const signer = new SignatureTemplate(must('SIGNER_TRADING_WIF'));
 // Every wallet's trading key is derived from SIGNER_MASTER_SECRET (see keys.ts).
-const keys = makeKeyRing({ masterHex: must('SIGNER_MASTER_SECRET'), network: 'chipnet' });
+const keys = makeKeyRing({ masterHex: must('SIGNER_MASTER_SECRET'), network: NETWORK });
 const secret = must('SIGNER_SHARED_SECRET');
 if (secret.length < 32) { console.error('[signer] SIGNER_SHARED_SECRET must be at least 32 chars'); process.exit(1); }
 const PORT = Number(process.env.SIGNER_PORT ?? 3100);
@@ -61,15 +66,19 @@ const policy: SignerPolicy = {
   maxTradesPerVaultPerDay: Number(process.env.SIGNER_MAX_TRADES_PER_VAULT_PER_DAY ?? '500'),
   controls: p => keys.controls(p),
 };
-const operatorAddress = (encodeCashAddress({ prefix: 'bchtest', type: 'p2pkh', payload: hash160(signer.getPublicKey()) }) as { address: string }).address;
+const operatorAddress = (encodeCashAddress({ prefix: NET.prefix, type: 'p2pkh', payload: hash160(signer.getPublicKey()) }) as { address: string }).address;
 const operatorLock = (cashAddressToLockingBytecode(operatorAddress) as { bytecode: Uint8Array }).bytecode;
 // Minty's platform fee: PLATFORM_FEE_BPS of the BCH side of every trade, to SIGNER_FEE_ADDRESS
 // (defaults to the operator address). Paid inside the same atomic trade tx.
 const feeBps = platformFeeBps();
 const feeAddress = process.env.SIGNER_FEE_ADDRESS || operatorAddress;
+if (!feeAddress.toLowerCase().startsWith(`${NET.prefix}:`)) {
+  console.error(`[signer] SIGNER_FEE_ADDRESS must be a ${NET.prefix}: address on ${NETWORK}`);
+  process.exit(1);
+}
 const feeLock = lockOf(feeAddress);
 const platformFee = feeBps > 0n ? { lockingBytecode: feeLock, bps: feeBps } : undefined;
-const market = new Market({ network: 'chipnet', electrumHost: process.env.VAULT_ELECTRUM_HOST || undefined, extraPools: process.env.VAULT_EXTRA_POOLS });
+const market = new Market({ network: NETWORK, electrumHost: process.env.VAULT_ELECTRUM_HOST || undefined, extraPools: process.env.VAULT_EXTRA_POOLS });
 const daily = new DailyCounter();
 
 // Alerts go to Telegram if SIGNER_ALERT_BOT_TOKEN + SIGNER_ALERT_CHAT_ID are set, else the log.
@@ -376,7 +385,7 @@ async function newVault(req: NewVaultRequest): Promise<{ ok: true; vault: Return
   let seed = coins.find(c => c.vout === 0 && c.satoshis >= 3_000n);
   if (!seed) {
     const biggest = coins.sort((a, b) => Number(b.satoshis - a.satoshis))[0];
-    if (!biggest || biggest.satoshis < 4_000n) return { ok: false, code: 'operator_needs_funding', message: `signer operator wallet ${operatorAddress} needs tBCH to create vaults` };
+    if (!biggest || biggest.satoshis < 4_000n) return { ok: false, code: 'operator_needs_funding', message: `signer operator wallet ${operatorAddress} needs ${NET.unit} to create vaults` };
     const { TransactionBuilder } = await import('cashscript');
     const tb = new TransactionBuilder({ provider: market.provider }).addInput(asUtxo(biggest), signer.unlockP2PKH()).addOutput({ to: operatorAddress, amount: biggest.satoshis - 500n });
     const prepTxid = await market.provider.sendRawTransaction(tb.build());
@@ -462,7 +471,7 @@ const server = createServer(async (req, res) => {
 
 // Localhost only: the bot talks to the signer on the same machine/private network.
 server.listen(PORT, process.env.SIGNER_HOST ?? '127.0.0.1', () => {
-  console.log(`=== Minty signer on ${process.env.SIGNER_HOST ?? '127.0.0.1'}:${PORT} (chipnet) ===`);
+  console.log(`=== Minty signer on ${process.env.SIGNER_HOST ?? '127.0.0.1'}:${PORT} (${NETWORK}) ===`);
   console.log(`[signer] operator key ${policy.tradingPubkeyHex}, allowlist ${allowlist.length} token(s), max buy ${policy.maxBuySats} sats`);
   console.log(`[signer] operator wallet (funds v1 vault creation): ${operatorAddress}`);
   console.log(`[signer] platform fee ${Number(feeBps) / 100}% -> ${feeAddress}`);

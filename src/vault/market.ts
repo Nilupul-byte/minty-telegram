@@ -17,9 +17,8 @@ import { SteadyElectrumProvider } from './electrum.js';
 import { binToHex, hexToBin, sha256 } from '@bitauth/libauth';
 import { guanacoRedeemScript, poolLabel, poolLock, poolRedeemScript, spotPrice, type Pool } from './vendor/pools.js';
 import { bestRoute, type Route } from './vendor/router.js';
-import { cauldronPoolScripts, discoverPoolScripts, type PoolScriptRef } from './vendor/discovery.js';
-
-export const INDEXER = { chipnet: 'https://indexer-chipnet.riften.net/cauldron' } as const;
+import { CAULDRON_INDEXER, cauldronPoolScripts, discoverPoolScripts, type PoolScriptRef } from './vendor/discovery.js';
+import type { Network } from '../network.js';
 /**
  * Minty's platform fee in basis points (100 = 1%) of the BCH side of every
  * trade: buys pay it out of the amount typed, sells out of the proceeds.
@@ -73,12 +72,30 @@ function extraScript(e: ExtraPool): PoolScriptRef {
   return { ownerPkh: owner, redeemScript, lockingBytecode: poolLock({ ownerPkh: owner, redeemScript, utxo: undefined as never }) };
 }
 
+/**
+ * Median time past of the last 11 blocks. Trades use MTP - 1 as their
+ * locktime, and the wallet's budget window runs on that clock, which lags wall
+ * time by about half of 11 blocks: ~5-20 min on chipnet (1-min blocks),
+ * ~1 h on mainnet (10-min blocks), more after slow blocks.
+ */
+export async function medianTimePastOf(provider: ElectrumNetworkProvider): Promise<number> {
+  const rpc = provider as unknown as Rpc;
+  const tip = await provider.getBlockHeight();
+  const times: number[] = [];
+  for (let h = tip - 10; h <= tip; h++) {
+    const hex = await rpc.performRequest('blockchain.block.header', h) as string;
+    times.push(Buffer.from(hex.slice(136, 144), 'hex').readUInt32LE(0));
+  }
+  times.sort((a, b) => a - b);
+  return times[5];
+}
+
 export class Market {
   readonly provider: ElectrumNetworkProvider;
   private extra: ExtraPool[];
-  private network: 'chipnet' | 'mainnet';
+  private network: Network;
 
-  constructor(opts: { network: 'chipnet'; electrumHost?: string; extraPools?: string; provider?: ElectrumNetworkProvider }) {
+  constructor(opts: { network: Network; electrumHost?: string; extraPools?: string; provider?: ElectrumNetworkProvider }) {
     this.network = opts.network;
     this.provider = opts.provider ?? new SteadyElectrumProvider(opts.network, opts.electrumHost);
     this.extra = parseExtraPools(opts.extraPools);
@@ -144,14 +161,7 @@ export class Market {
 
   /** Median time past of the last 11 blocks: the latest unix time a locktime can use and be accepted now. */
   async medianTimePast(): Promise<number> {
-    const tip = await this.provider.getBlockHeight();
-    const times: number[] = [];
-    for (let h = tip - 10; h <= tip; h++) {
-      const hex = await this.rpc().performRequest('blockchain.block.header', h) as string;
-      times.push(Buffer.from(hex.slice(136, 144), 'hex').readUInt32LE(0));
-    }
-    times.sort((a, b) => a - b);
-    return times[5];
+    return medianTimePastOf(this.provider);
   }
 
   private scriptCache = new Map<string, { at: number; scripts: PoolScriptRef[] }>();
@@ -206,8 +216,8 @@ export class Market {
     let info: TokenInfo | null = null;
     try {
       const [meta, pools] = await Promise.all([
-        fetch(`${INDEXER.chipnet}/tokens/list_cached_by_ids?ids=${category}`, { signal: AbortSignal.timeout(8_000) }).then(r => (r.ok ? r.json() : [])) as Promise<IndexerToken[]>,
-        fetch(`${INDEXER.chipnet}/pool/active?token=${category}`, { signal: AbortSignal.timeout(8_000) }).then(r => (r.ok ? r.json() : { active: [] })) as Promise<{ active?: Array<{ sats: number }> }>,
+        fetch(`${CAULDRON_INDEXER[this.network]}/tokens/list_cached_by_ids?ids=${category}`, { signal: AbortSignal.timeout(8_000) }).then(r => (r.ok ? r.json() : [])) as Promise<IndexerToken[]>,
+        fetch(`${CAULDRON_INDEXER[this.network]}/pool/active?token=${category}`, { signal: AbortSignal.timeout(8_000) }).then(r => (r.ok ? r.json() : { active: [] })) as Promise<{ active?: Array<{ sats: number }> }>,
       ]);
       const m = meta.find(t => t.token_id === category);
       const active = pools.active ?? [];

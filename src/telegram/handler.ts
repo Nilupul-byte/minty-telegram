@@ -2,6 +2,7 @@
 //  - questions go to Minty (her backend answers, see src/minty/answer-client.ts), which can only talk;
 //  - commands are plain code. Wallet commands (Phase 2) are recognized here
 //    but are not live, and the LLM is never asked to run one.
+import { net } from '../network.js';
 import type { BotIdentity, TgMessage, TgUpdate } from './types.js';
 import {
   routeMessage, isGroup, WALLET_COMMANDS, limitExceeded, displayName, type Limits, type UsageCounts,
@@ -30,7 +31,7 @@ export interface HandlerDeps {
     isChatEnabled(chatId: number): boolean;
     setChatEnabled(chatId: number, enabled: boolean, title: string | null): void;
   };
-  /** Vault commands (chipnet test). Absent = wallet commands answer "not live yet". */
+  /** Vault commands. Absent = wallet commands answer "not live yet". */
   vault?: {
     ops: VaultOps;
     store: VaultStore;
@@ -81,17 +82,20 @@ Trading from chat (a personal non-custodial vault) is in development and not liv
   disabled: `OK, I'll stay quiet in this group. An admin can turn me back on with /minty_on.`,
   enabled: `I'm on in this group. Tag me with a BCH question any time.`,
   unknownDm: `I don't know that command. Just ask me a question about BCH.`,
-  vaultTestDm: `\n\nVault test (chipnet, test coins only): /vault`,
-  tradingDm: `\n\nTrading from your vault (chipnet):
-/tokens, /price TEST
-/buy TEST 0.001   (I reply with a quote, then you send /confirm)
-/sell TEST 25%    (same: quote, then /confirm)
-/limit buy TEST 0.001 -10%
-/limit sell TEST 25% +30%
-/dip TEST 0.001 10,25,50   (buy ladder)
-/tp TEST 25% 25,50,100     (take-profit ladder)
-/stop TEST 50% 20          (stop loss)
-/orders, /cancel <id|all>`,
+  get vaultTestDm() { return net().testCoins ? `\n\nVault test (chipnet, test coins only): /vault` : `\n\nYour Smart Wallet: /vault`; },
+  get tradingDm() {
+    const t = net().testCoins ? 'TEST' : 'TOKEN';
+    return `\n\nTrading from your vault (${net().network}):
+/tokens, /price ${t}
+/buy ${t} 0.001   (I reply with a quote, then you send /confirm)
+/sell ${t} 25%    (same: quote, then /confirm)
+/limit buy ${t} 0.001 -10%
+/limit sell ${t} 25% +30%
+/dip ${t} 0.001 10,25,50   (buy ladder)
+/tp ${t} 25% 25,50,100     (take-profit ladder)
+/stop ${t} 50% 20          (stop loss)
+/orders, /cancel <id|all>`;
+  },
 };
 
 async function reply(deps: HandlerDeps, msg: TgMessage, text: string): Promise<void> {

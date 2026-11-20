@@ -1,4 +1,4 @@
-// Vault trading from Telegram (DM only, chipnet test). Plain code, never the
+// Vault trading from Telegram (DM only; chipnet or mainnet, see src/network.ts). Plain code, never the
 // LLM. Minty never signs: it quotes from the chain, asks the user to confirm,
 // then sends a trade INTENT to the signer process (src/signer/), which re-reads
 // the chain, applies its own policy and signs. The vault covenant caps the rest.
@@ -11,7 +11,7 @@
 //   /limit sell <token> <pct>% <+25% | -20% | @price>
 //   /dip <token> <tBCH each> 10,25,50        buy ladder below the current price
 //   /tp <token> <pct each>% 25,50,100        take-profit ladder above
-//   /stop <token> <pct>% <drop>              stop loss, e.g. /stop TEST 50% 20
+//   /stop <token> <pct>% <drop>              stop loss, e.g. /stop ${EX()} 50% 20
 //   /orders, /cancel <n|all>       (n = the user's own order number, see db num)
 import type { Pool } from '../vault/vendor/pools.js';
 import type { Wallet } from '../vault/wallet-record.js';
@@ -23,6 +23,10 @@ import type { TelegramOrderRow } from '../db/index.js';
 import {
   fmtBch, fmtInt, fmtPrice, parseBchAmount, parseLevels, parsePercent, parseTrigger, shortCat,
 } from './trade-parse.js';
+import { net } from '../network.js';
+
+/** Token name used in usage examples: chipnet's TEST, a placeholder on mainnet. */
+const EX = () => (net().testCoins ? 'TEST' : 'TOKEN');
 
 export const TRADE_COMMANDS = new Set(['tokens', 'price', 'buy', 'sell', 'confirm', 'limit', 'dip', 'tp', 'stop', 'orders', 'cancel']);
 
@@ -97,7 +101,7 @@ export function explainFailure(r: Extract<TradeResult, { ok: false }>): string {
     case 'allowlist_mismatch': return 'your wallet was made with a token list the signer no longer knows. Withdraw, archive it, and create a new wallet.';
     case 'signer_unreachable': return 'the trading signer is offline right now. Try again shortly.';
     case 'no_tokens': return "your vault doesn't hold that token.";
-    case 'no_coin': return 'this Smart Wallet has no free BCH right now. Deposit some tBCH to it.';
+    case 'no_coin': return `this Smart Wallet has no free BCH right now. Deposit some ${net().unit} to it.`;
     case 'too_small': return `not enough BCH in one vault coin (${r.message}).`;
     case 'paused': return "Minty's safety switch has paused all trading while we check something. Your funds are safe and withdrawals still work.";
     case 'wallet_rate': return 'this wallet traded unusually much in the last hour, so trading is held for a bit as a safety check. Withdrawals still work.';
@@ -111,7 +115,7 @@ function tradeDoneText(book: TokenBook, r: Extract<TradeResult, { ok: true }>): 
     ? `Bought ${fmtInt(BigInt(r.tokens))} ${tok} for ${fmtBch(BigInt(r.sats))}`
     : `Sold ${fmtInt(BigInt(r.tokens))} ${tok} for ${fmtBch(BigInt(r.sats))}`;
   const via = r.venues?.length ? ` via ${r.venues.join(' + ')}${r.txids && r.txids.length > 1 ? ` (${r.txids.length} txs)` : ''}` : '';
-  return `${what}${via} (network fee ${r.minerFee} sats${r.platformFee && r.platformFee !== '0' ? `, Minty fee ${r.platformFee} sats` : ''}${r.protocolFee && r.protocolFee !== '0' ? `, DEX protocol fee ${r.protocolFee} sats` : ''}).${r.partial ? ' Partly filled: the rest was not traded.' : ''} Price ${fmtPrice(r.priceBefore)} -> ${fmtPrice(r.priceAfter)}.\nhttps://chipnet.chaingraph.cash/tx/${r.txid}`;
+  return `${what}${via} (network fee ${r.minerFee} sats${r.platformFee && r.platformFee !== '0' ? `, Minty fee ${r.platformFee} sats` : ''}${r.protocolFee && r.protocolFee !== '0' ? `, DEX protocol fee ${r.protocolFee} sats` : ''}).${r.partial ? ' Partly filled: the rest was not traded.' : ''} Price ${fmtPrice(r.priceBefore)} -> ${fmtPrice(r.priceAfter)}.\n${net().explorerTx}${r.txid}`;
 }
 
 export async function handleTradeCommand(
@@ -126,7 +130,7 @@ export async function handleTradeCommand(
       const p = await deps.price(t.category).catch(() => null);
       return `${t.name ?? shortCat(t.category)}  ${p ? `${fmtPrice(p.price)} sats/token` : 'no pool'}  (${t.category.slice(0, 12)}…)`;
     }));
-    return `Tradable tokens (chipnet, prices from Cauldron):\n${lines.join('\n')}\n\nUse the name or the first characters of the id, e.g. /price ${book.list[0]?.name ?? book.list[0]?.category.slice(0, 6) ?? ''}`;
+    return `Tradable tokens (${net().network}, prices from Cauldron):\n${lines.join('\n')}\n\nUse the name or the first characters of the id, e.g. /price ${book.list[0]?.name ?? book.list[0]?.category.slice(0, 6) ?? ''}`;
   }
 
   if (ctx.command === 'price') {
@@ -136,7 +140,7 @@ export async function handleTradeCommand(
     return p ? `${t.label}: ${fmtPrice(p.price)} sats per token (deepest pool: ${fmtBch(p.pool.utxo.satoshis)})` : `${t.label} has no pool right now (Cauldron or Guanaco).`;
   }
 
-  if (!ctx.vault) return 'You need a vault first: /vault bchtest:your_address';
+  if (!ctx.vault) return `You need a vault first: /vault ${net().prefix}:your_address`;
   if (!deps.signer) return 'Trading is not switched on yet (no signer configured).';
   const { params, json } = ctx.vault;
   const maxSellPct = Number(params.maxSellBps) / 100;
@@ -156,7 +160,7 @@ export async function handleTradeCommand(
     if (!p) return `${t.label} has no pool right now (Cauldron or Guanaco).`;
     if (ctx.command === 'buy') {
       const sats = parseBchAmount(a[1]);
-      if (!sats) return 'Usage: /buy <token> <tBCH amount>, e.g. /buy TEST 0.001';
+      if (!sats) return `Usage: /buy <token> <${net().unit} amount>, e.g. /buy ${EX()} 0.001`;
       if (sats > params.maxTradeLossSats - 3_000n) return `That's over your vault's per-trade cap (${fmtBch(params.maxTradeLossSats - 3_000n)} incl. fees).`;
       const q = deps.quote(p.pools ?? p.pool, 'buy', sats);
       const minOut = applySlip(q.out, DEFAULT_SLIPPAGE_BPS);
@@ -167,7 +171,7 @@ Price ${fmtPrice(q.priceBefore)} -> ${fmtPrice(q.priceAfter)} after your buy. Ro
 Send /confirm within 2 minutes to buy.`;
     }
     const bps = parsePercent(a[1]);
-    if (!bps) return `Usage: /sell <token> <percent>%, e.g. /sell TEST 25% (max ${maxSellPct}% per trade)`;
+    if (!bps) return `Usage: /sell <token> <percent>%, e.g. /sell ${EX()} 25% (max ${maxSellPct}% per trade)`;
     if (bps > params.maxSellBps) return `Your vault sells at most ${maxSellPct}% of a holding per trade. Try /sell ${a[0]} ${maxSellPct}%`;
     const coins = tokenCoins(await deps.vaultCoins(ctx.vault), t.category);
     const held = coins.reduce((s, x) => s + x, 0n);
@@ -205,7 +209,7 @@ Send /confirm within 2 minutes to sell.`;
 
   if (ctx.command === 'limit') {
     const side = a[0];
-    if (side !== 'buy' && side !== 'sell') return 'Usage:\n/limit buy <token> <tBCH> <-10% | @price>\n/limit sell <token> <pct>% <+25% | -20% | @price>';
+    if (side !== 'buy' && side !== 'sell') return `Usage:\n/limit buy <token> <${net().unit}> <-10% | @price>\n/limit sell <token> <pct>% <+25% | -20% | @price>`;
     const t = resolveToken(book, a[1]);
     if ('error' in t) return t.error;
     const p = await deps.price(t.category);
@@ -214,7 +218,7 @@ Send /confirm within 2 minutes to sell.`;
     if (!trig) return 'Trigger must be like -10%, +25% or @5.2 (sats per token).';
     if (side === 'buy') {
       const sats = parseBchAmount(a[2]);
-      if (!sats) return 'Usage: /limit buy <token> <tBCH> <-10% | @price>';
+      if (!sats) return `Usage: /limit buy <token> <${net().unit}> <-10% | @price>`;
       if (sats > params.maxTradeLossSats - 3_000n) return `That's over your vault's per-trade cap (${fmtBch(params.maxTradeLossSats - 3_000n)}).`;
       if (trig.price >= p.price) return `A limit buy triggers when the price drops to it. ${fmtPrice(trig.price)} isn't below the current ${fmtPrice(p.price)}; use /buy for now.`;
       const id = deps.orders.create({ ...base, side: 'buy', category: t.category, amount: sats.toString(), trigger_price: trig.price, direction: 'below', ref_price: p.price, slippage_bps: DEFAULT_SLIPPAGE_BPS, kind: 'limit' });
@@ -236,13 +240,13 @@ Send /confirm within 2 minutes to sell.`;
     if (!p) return `${t.label} has no pool right now (Cauldron or Guanaco).`;
     if (ctx.command === 'dip') {
       const sats = parseBchAmount(a[1]);
-      if (!sats || !levels || levels.some(l => l >= 100)) return 'Usage: /dip <token> <tBCH per step> <drops>, e.g. /dip TEST 0.001 10,25,50';
+      if (!sats || !levels || levels.some(l => l >= 100)) return `Usage: /dip <token> <${net().unit} per step> <drops>, e.g. /dip ${EX()} 0.001 10,25,50`;
       if (sats > params.maxTradeLossSats - 3_000n) return `Each step must be under your vault's per-trade cap (${fmtBch(params.maxTradeLossSats - 3_000n)}).`;
       const ids = levels.map(l => deps.orders.create({ ...base, side: 'buy', category: t.category, amount: sats.toString(), trigger_price: p.price * (1 - l / 100), direction: 'below', ref_price: p.price, slippage_bps: DEFAULT_SLIPPAGE_BPS, kind: 'dip' }));
       return `Buy-the-dip ladder for ${t.label} (now ${fmtPrice(p.price)}):\n${levels.map((l, i) => `#${ids[i]}  -${l}% -> buy ${fmtBch(sats)} at ${fmtPrice(p.price * (1 - l / 100))}`).join('\n')}\n\nEach step needs its own confirmed vault coin moment (one trade per coin per block). /orders`;
     }
     const bps = parsePercent(a[1]);
-    if (!bps || !levels || bps > params.maxSellBps) return `Usage: /tp <token> <pct per step>% <rises>, e.g. /tp TEST 25% 25,50,100 (pct up to ${maxSellPct}%)`;
+    if (!bps || !levels || bps > params.maxSellBps) return `Usage: /tp <token> <pct per step>% <rises>, e.g. /tp ${EX()} 25% 25,50,100 (pct up to ${maxSellPct}%)`;
     const ids = levels.map(l => deps.orders.create({ ...base, side: 'sell', category: t.category, amount: bps.toString(), trigger_price: p.price * (1 + l / 100), direction: 'above', ref_price: p.price, slippage_bps: DEFAULT_SLIPPAGE_BPS, kind: 'tp' }));
     return `Take-profit ladder for ${t.label} (now ${fmtPrice(p.price)}):\n${levels.map((l, i) => `#${ids[i]}  +${l}% -> sell ${Number(bps) / 100}% of holding at ${fmtPrice(p.price * (1 + l / 100))}`).join('\n')}\n\n/orders`;
   }
@@ -252,7 +256,7 @@ Send /confirm within 2 minutes to sell.`;
     if ('error' in t) return t.error;
     const bps = parsePercent(a[1]);
     const drop = Number((a[2] ?? '').replace(/^-/, '').replace(/%$/, ''));
-    if (!bps || bps > params.maxSellBps || !(drop > 0 && drop < 100)) return `Usage: /stop <token> <pct to sell>% <drop %>, e.g. /stop TEST 50% 20 (pct up to ${maxSellPct}%)`;
+    if (!bps || bps > params.maxSellBps || !(drop > 0 && drop < 100)) return `Usage: /stop <token> <pct to sell>% <drop %>, e.g. /stop ${EX()} 50% 20 (pct up to ${maxSellPct}%)`;
     const p = await deps.price(t.category);
     if (!p) return `${t.label} has no pool right now (Cauldron or Guanaco).`;
     const trig = p.price * (1 - drop / 100);
