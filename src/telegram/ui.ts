@@ -24,14 +24,14 @@ import { sellQuote } from '../vault/market.js';
 import { CURRENCIES, isCurrency, makeMoney, type CurrencyCode, type Money } from './fiat.js';
 import type { TradeRequest } from '../signer/policy.js';
 import { CUSTOM_CHOICES, DEFAULT_GUARDRAILS, WALLET_NOUN, validateGuardrails, type Guardrails } from '../vault/presets.js';
-import { fmtInt, fmtPrice, parseBchAmount, parsePercent, SATS_PER_BCH } from './trade-parse.js';
+import { fmtInt, fmtPrice, fmtTokens, parseBchAmount, parsePercent, parseTokenAmount, perWholeToken, SATS_PER_BCH } from './trade-parse.js';
 import { net } from '../network.js';
 
 // ---------- deps ----------
 
 export interface UiIo {
-  send(chatId: number, html: string, o?: { keyboard?: InlineKeyboard; forceReply?: { placeholder: string } }): Promise<{ message_id: number }>;
-  edit(chatId: number, messageId: number, html: string, o?: { keyboard?: InlineKeyboard }): Promise<void>;
+  send(chatId: number, html: string, o?: { keyboard?: InlineKeyboard; forceReply?: { placeholder: string }; preview?: string | null }): Promise<{ message_id: number }>;
+  edit(chatId: number, messageId: number, html: string, o?: { keyboard?: InlineKeyboard; preview?: string | null }): Promise<void>;
   answer(callbackId: string, text?: string, alert?: boolean): Promise<void>;
   sendDocument(chatId: number, filename: string, content: string, caption: string): Promise<void>;
   /** Delete a message (🗑, and replacing a dashboard after a trade). */
@@ -92,7 +92,8 @@ interface Session {
   token?: { category: string; amountSats: bigint; walletId: number | null };
   limit?: { kind: LimitKind; triggerPct: number; amountSats: bigint; sellBps: bigint };
   draft?: { preset: 'default' | 'custom'; g: Guardrails; step: 'choose' | 'custom' | 'address' };
-  pending?: { kind: PendingKind; expires: number };
+  /** promptId: the bot's question message, deleted once answered (clears Telegram's grey input hint). */
+  pending?: { kind: PendingKind; expires: number; promptId?: number };
   positions?: string[];
   withdrawWalletId?: number;
   /** Token categories on the withdraw screen (buttons carry an index). */
@@ -133,6 +134,15 @@ const SLIPPAGES = [100, 200, 500, 1000];
 const U = () => net().unit;
 const PFX = () => net().prefix;
 const EXPLORER = () => net().explorerTx;
+/** Display decimals of a token (published metadata; 0 = raw units when unknown). Cached by the market. */
+async function decOf(d: UiDeps, category: string): Promise<number> {
+  return (await d.trade.tokenMeta?.(category).catch(() => null))?.decimals ?? 0;
+}
+async function decMap(d: UiDeps, categories: string[]): Promise<Map<string, number>> {
+  const uniq = [...new Set(categories)];
+  const ds = await Promise.all(uniq.map(c => decOf(d, c)));
+  return new Map(uniq.map((c, i) => [c, ds[i]]));
+}
 /** "· chipnet test" / "· Bitcoin Cash" after the Minty title. */
 const netTag = () => (net().testCoins ? `${net().network} test` : 'Bitcoin Cash');
 /** Bottom line of the welcome screen: what the coins are worth and the risk. */
@@ -197,7 +207,7 @@ function resolveAnyToken(d: UiDeps, input: string): string | null {
   return null;
 }
 
-interface Screen { html: string; keyboard?: InlineKeyboard }
+interface Screen { html: string; keyboard?: InlineKeyboard; /** Image preview above the text (token icon). */ preview?: string | null }
 
 const menuRow = (back?: { text: string; data: string }) => [...(back ? [btn(back.text, back.data)] : []), btn('⌂ Menu', 'h')];
 
@@ -265,6 +275,7 @@ async function pnlScreen(d: UiDeps, userId: number, walletId?: number): Promise<
   const sgn = (x: bigint) => `${x > 0n ? '+' : x < 0n ? '−' : ''}${bchShort(x < 0n ? -x : x)}`;
   const mark = (x: bigint) => (x > 0n ? '🟢' : x < 0n ? '🔴' : '⚪️');
   const total = p.realizedSats + p.unrealizedSats;
+  const decs = await decMap(d, p.tokens.map(t => t.category));
   const rows = p.tokens
     .sort((a, b) => Number((b.valueSats ?? 0n) - (a.valueSats ?? 0n)))
     .slice(0, 12)
@@ -272,7 +283,7 @@ async function pnlScreen(d: UiDeps, userId: number, walletId?: number): Promise<
       const open = t.valueSats !== null && t.heldTokens > 0n ? t.valueSats - t.costSats : 0n;
       const tp = t.realizedSats + open;
       const held = t.heldTokens > 0n
-        ? `\n   holding ${fmtInt(t.heldTokens)} · cost ${bchShort(t.costSats)} · worth ${t.valueSats !== null ? bchShort(t.valueSats) : '?'} ${U()}`
+        ? `\n   holding ${fmtTokens(t.heldTokens, decs.get(t.category) ?? 0)} · cost ${bchShort(t.costSats)} · worth ${t.valueSats !== null ? bchShort(t.valueSats) : '?'} ${U()}`
         : '\n   closed';
       return `${mark(tp)} <b>${esc(tokenLabel(d, t.category))}</b> ${sgn(tp)} ${U()}${held}${t.realizedSats !== 0n ? ` · realized ${sgn(t.realizedSats)}` : ''}`;
     });
@@ -298,10 +309,10 @@ async function positionsScreen(d: UiDeps, userId: number, forSell = false): Prom
   const s = session(userId);
   s.positions = b.tokens.filter(t => !t.nft).map(t => t.category);
   const rows = await Promise.all(s.positions.map(async c => {
-    const p = await d.trade.price(c).catch(() => null);
+    const [p, dec] = await Promise.all([d.trade.price(c).catch(() => null), decOf(d, c)]);
     const held = heldOf(b, c);
     const value = p ? BigInt(Math.floor(Number(held) * p.price)) : null;
-    return `• <b>${esc(tokenLabel(d, c))}</b>: ${fmtInt(held)}${value !== null ? ` ≈ ${bchShort(value)} ${U()}${m.approx(value)}` : ''}`;
+    return `• <b>${esc(tokenLabel(d, c))}</b>: ${fmtTokens(held, dec)}${value !== null ? ` ≈ ${bchShort(value)} ${U()}${m.approx(value)}` : ''}`;
   }));
   const kb: InlineKeyboard = s.positions.map((c, i) => [btn(`${forSell ? '🔴 Sell ' : ''}${tokenLabel(d, c)}`, `p:${i}`)]);
   kb.push(menuRow());
@@ -321,7 +332,9 @@ async function tokenScreen(d: UiDeps, userId: number): Promise<Screen> {
   const name = info?.symbol || info?.name || tokenLabel(d, category);
   if (!p) return { html: `🪙 <b>${esc(name)}</b>\n<code>${category}</code>\n\nNo pool found for this token (Cauldron or Guanaco).`, keyboard: [navRow()] };
   const st = d.wallets.settings(userId);
-  const m = await moneyFor(d, userId);
+  // Decimals + icon: from the token info we just read, else the cached metadata.
+  const [m, meta] = await Promise.all([moneyFor(d, userId), info ? Promise.resolve(info) : d.trade.tokenMeta?.(category).catch(() => null) ?? Promise.resolve(null)]);
+  const dec = meta?.decimals ?? 0;
   const pct = (x: number | null | undefined) => (x === null || x === undefined ? '?' : `${x > 0 ? '+' : ''}${x.toFixed(1)}%`);
   const indexed = !!info && info.poolCount > 0;
   const liquidity = (indexed ? info!.liquiditySats : p.pool.utxo.satoshis) * 2n;
@@ -332,7 +345,7 @@ async function tokenScreen(d: UiDeps, userId: number): Promise<Screen> {
   // Pool Info
   html += `\n\n<b>Pool Info</b>`;
   html += `\n🏦 DEX: <b>Cauldron V2</b> ✅`;
-  html += `\n💵 Price: <b>${m.px(p.price)}</b>${info && (info.change24hPct !== null || info.change7dPct !== null) ? ` | 24h <b>${pct(info.change24hPct)}</b> | 7d <b>${pct(info.change7dPct)}</b>` : ''}`;
+  html += `\n💵 Price: <b>${m.px(perWholeToken(p.price, dec))}</b>${info && (info.change24hPct !== null || info.change7dPct !== null) ? ` | 24h <b>${pct(info.change24hPct)}</b> | 7d <b>${pct(info.change7dPct)}</b>` : ''}`;
   html += `\n💧 Liq: <b>${bchShort(liquidity)} ${U()}</b>${m.approx(liquidity)}${indexed ? ` | ${info!.poolCount} pool${info!.poolCount === 1 ? '' : 's'}` : ' | on-chain, not yet on Cauldron'}`;
   if (info?.listedAt) {
     const days = Math.max(0, Math.floor(((d.now?.() ?? Date.now()) - info.listedAt) / 86_400_000));
@@ -352,23 +365,25 @@ async function tokenScreen(d: UiDeps, userId: number): Promise<Screen> {
     : `\n⚠️ Not on Minty's reviewed list: names can be copied, check the id`;
   if (liquidity < 1_000_000n) html += `\n⚠️ Thin liquidity: small trades move the price a lot`;
 
+  // Token icon as a small preview above the card (Telegram fetches it, not us).
+  const preview = d.trade.iconFor ? d.trade.iconFor(category, meta?.icon ?? null) : null;
   const kb: InlineKeyboard = [];
   if (!w) {
     kb.push([btn(`➕ Create ${WALLET_NOUN}`, 'w:n', 'success')], navRow());
-    return { html: `${html}\n\nCreate a ${WALLET_NOUN} to trade.`, keyboard: kb };
+    return { html: `${html}\n\nCreate a ${WALLET_NOUN} to trade.`, keyboard: kb, preview };
   }
   const v = walletVault(d, w);
-  const b = await d.vault.balance(v).catch(() => null);
+  // Balance and coins in parallel (each is a chain read).
+  const [b, coins] = await Promise.all([d.vault.balance(v).catch(() => null), d.trade.vaultCoins(v).catch(() => [] as Awaited<ReturnType<UiDeps["trade"]["vaultCoins"]>>)]);
   const held = b ? heldOf(b, category) : 0n;
   const heldValue = held ? BigInt(Math.floor(Number(held) * p.price)) : 0n;
-  html += `\n\n💼 <b>${esc(w.label)}</b> ${b ? `${bchShort(b.sats)} ${U()}` : '?'} | <b>${fmtInt(held)}</b> ${esc(name)}${held ? ` ≈ ${bchShort(heldValue)} ${U()}${m.approx(heldValue)}` : ''}`;
+  html += `\n\n💼 <b>${esc(w.label)}</b> ${b ? `${bchShort(b.sats)} ${U()}` : '?'} | <b>${fmtTokens(held, dec)}</b> ${esc(name)}${held ? ` ≈ ${bchShort(heldValue)} ${U()}${m.approx(heldValue)}` : ''}`;
   try {
     const q = d.trade.quote(p.pools ?? p.pool, 'buy', QUICK_BUYS[1]);
     const impact = ((q.priceAfter / q.priceBefore) - 1) * 100;
-    html += `\n🔎 ${bchShort(QUICK_BUYS[1])} ${U()} → ≈ <b>${fmtInt(q.out)}</b> ${esc(name)} | impact <b>${impact.toFixed(1)}%</b>${impact >= 5 ? ' ⚠️' : ''}${q.venue ? `\n🧭 Route: ${esc(q.venue)}` : ''}${q.fee ? ` · Minty fee 1%` : ''}`;
+    html += `\n🔎 ${bchShort(QUICK_BUYS[1])} ${U()} → ≈ <b>${fmtTokens(q.out, dec)}</b> ${esc(name)} | impact <b>${impact.toFixed(1)}%</b>${impact >= 5 ? ' ⚠️' : ''}${q.venue ? `\n🧭 Route: ${esc(q.venue)}` : ''}${q.fee ? ` · Minty fee 1%` : ''}`;
   } catch { /* pool too small for a quote */ }
   // Buys spend BCH-only coins (a coin holds BCH + at most one token).
-  const coins = await d.trade.vaultCoins(v).catch(() => []);
   const free = coins.filter(c => !c.token).reduce((t, c) => t + c.satoshis, 0n);
   if (b && b.sats > 0n && free < QUICK_BUYS[0] + 5_000n) {
     html += `\n⚠️ No free BCH in ${esc(w.label)} to buy with. Deposit to it to buy more.`;
@@ -387,7 +402,7 @@ async function tokenScreen(d: UiDeps, userId: number): Promise<Screen> {
   kb.push([btn(`💼 ${w.label}${wallets.length > 1 ? ' ⇄' : ''}`, wallets.length > 1 ? 't:wc' : 'w'), btn('⏰ Orders', 'o'), btn('🔔 Alert', 'l:k:alert')]);
   kb.push([btn('🎯 Limit / TP / SL', 'l')]);
   kb.push(navRow());
-  return { html, keyboard: kb };
+  return { html, keyboard: kb, preview };
 }
 
 async function limitScreen(d: UiDeps, userId: number): Promise<Screen> {
@@ -395,16 +410,17 @@ async function limitScreen(d: UiDeps, userId: number): Promise<Screen> {
   if (!s.token) return homeScreen(d, userId);
   s.limit ??= { kind: 'dip', triggerPct: -10, amountSats: QUICK_BUYS[1], sellBps: 5000n };
   const L = s.limit;
-  const [p, m] = await Promise.all([d.trade.price(s.token.category), moneyFor(d, userId)]);
+  const [p, m, dec] = await Promise.all([d.trade.price(s.token.category), moneyFor(d, userId), decOf(d, s.token.category)]);
   const name = tokenLabel(d, s.token.category);
   if (!p) return { html: 'No pool for this token right now.', keyboard: [navRow()] };
   const trig = p.price * (1 + L.triggerPct / 100);
+  const px = (raw: number) => m.px(perWholeToken(raw, dec));
   const sign = `${L.triggerPct > 0 ? '+' : ''}${L.triggerPct}%`;
   const title = L.kind === 'dip' ? '🟢 Buy the dip' : L.kind === 'tp' ? '💰 Take profit' : L.kind === 'stop' ? '🛑 Stop loss' : '🔔 Price alert';
   const what = L.kind === 'alert'
-    ? `message you when ${esc(name)} ${L.triggerPct > 0 ? 'rises' : 'falls'} to <b>${m.px(trig)}</b> (${sign}). No trade.`
-    : `${L.kind === 'dip' ? `buy <b>${bchShort(L.amountSats)} ${U()}</b> of ${esc(name)}` : `sell <b>${Number(L.sellBps) / 100}%</b> of your ${esc(name)}`} when the price ${L.kind === 'tp' ? 'rises' : 'falls'} to <b>${m.px(trig)}</b> (${sign}).`;
-  const html = `<b>${title}</b> · ${esc(name)}\n💵 Price now <b>${m.px(p.price)}</b>\n\n${what[0].toUpperCase()}${what.slice(1)}\n\n⏱ Checked every 20 s · expires in ${ORDER_TTL_DAYS} days${L.kind === 'stop' ? '\n🛑 Stops accept up to 10% slippage so they still fill in a fast drop' : ''}${m.note()}`;
+    ? `message you when ${esc(name)} ${L.triggerPct > 0 ? 'rises' : 'falls'} to <b>${px(trig)}</b> (${sign}). No trade.`
+    : `${L.kind === 'dip' ? `buy <b>${bchShort(L.amountSats)} ${U()}</b> of ${esc(name)}` : `sell <b>${Number(L.sellBps) / 100}%</b> of your ${esc(name)}`} when the price ${L.kind === 'tp' ? 'rises' : 'falls'} to <b>${px(trig)}</b> (${sign}).`;
+  const html = `<b>${title}</b> · ${esc(name)}\n💵 Price now <b>${px(p.price)}</b>\n\n${what[0].toUpperCase()}${what.slice(1)}\n\n⏱ Checked every 20 s · expires in ${ORDER_TTL_DAYS} days${L.kind === 'stop' ? '\n🛑 Stops accept up to 10% slippage so they still fill in a fast drop' : ''}${m.note()}`;
   const kinds: Array<[LimitKind, string]> = [['dip', '🟢 Dip'], ['tp', '💰 TP'], ['stop', '🛑 Stop'], ['alert', '🔔 Alert']];
   const kb: InlineKeyboard = [
     kinds.map(([k, label]) => btn(tick(L.kind === k, label), `l:k:${k}`, L.kind === k ? 'primary' : undefined)),
@@ -421,7 +437,8 @@ async function ordersScreen(d: UiDeps, userId: number): Promise<Screen> {
   const open = d.trade.orders.list(userId, 'open');
   const m = await moneyFor(d, userId);
   const wallets = new Map(d.wallets.list(userId).map(w => [w.id, w.label]));
-  const lines = open.map(o => `${esc(orderLine(d.trade.tokens, o, m))}${o.wallet_id ? ` · ${esc(wallets.get(o.wallet_id) ?? '?')}` : ''}`);
+  const odecs = await decMap(d, open.map(o => o.category));
+  const lines = open.map(o => `${esc(orderLine(d.trade.tokens, o, m, odecs.get(o.category) ?? 0))}${o.wallet_id ? ` · ${esc(wallets.get(o.wallet_id) ?? '?')}` : ''}`);
   const kb: InlineKeyboard = [];
   for (let i = 0; i < open.length; i += 3) kb.push(open.slice(i, i + 3).map(o => btn(`✖ #${o.num}`, `o:c:${o.num}`)));
   if (open.length) kb.push([btn('✖ Cancel all', 'o:ca')]);
@@ -518,7 +535,8 @@ async function withdrawScreen(d: UiDeps, userId: number, walletId?: number): Pro
   const v = walletVault(d, w);
   const b = await d.vault.balance(v);
   const others = d.wallets.list(userId).filter(x => x.id !== w.id).slice(0, 3);
-  const toks = b.tokens.map(t => `\n• ${fmtInt(t.amount)} ${esc(tokenLabel(d, t.category))}`).join('');
+  const decs = await decMap(d, b.tokens.map(t => t.category));
+  const toks = b.tokens.map(t => `\n• ${t.nft ? fmtInt(t.amount) : fmtTokens(t.amount, decs.get(t.category) ?? 0)} ${esc(tokenLabel(d, t.category))}`).join('');
   const fungible = b.tokens.filter(t => !t.nft && t.amount > 0n).slice(0, 4);
   s.withdrawTokens = fungible.map(t => t.category);
   const some = !!d.vault.withdrawSome && b.utxoCount > 0;
@@ -550,17 +568,19 @@ function settingsScreen(d: UiDeps, userId: number): Screen {
 async function render(d: UiDeps, userId: number, chatId: number, screen: Screen, messageId?: number) {
   const s = session(userId);
   if (messageId) {
-    await d.io.edit(chatId, messageId, screen.html, { keyboard: screen.keyboard });
+    await d.io.edit(chatId, messageId, screen.html, { keyboard: screen.keyboard, preview: screen.preview });
     s.panel = { chatId, messageId };
   } else {
-    const m = await d.io.send(chatId, screen.html, { keyboard: screen.keyboard });
+    const m = await d.io.send(chatId, screen.html, { keyboard: screen.keyboard, preview: screen.preview });
     s.panel = { chatId, messageId: m.message_id };
   }
 }
 
 async function prompt(d: UiDeps, userId: number, chatId: number, kind: PendingKind, text: string, placeholder: string) {
-  session(userId).pending = { kind, expires: (d.now?.() ?? Date.now()) + PENDING_MS };
-  await d.io.send(chatId, text, { forceReply: { placeholder } });
+  const s = session(userId);
+  s.pending = { kind, expires: (d.now?.() ?? Date.now()) + PENDING_MS };
+  const m = await d.io.send(chatId, text, { forceReply: { placeholder } });
+  if (s.pending?.kind === kind) s.pending.promptId = m.message_id;
 }
 
 function tokenWallet(d: UiDeps, userId: number): TelegramWalletRow | null {
@@ -591,15 +611,15 @@ async function marketTrade(d: UiDeps, userId: number, side: 'buy' | 'sell', amou
     // (same coin split, a miner fee per tx), or a small sell fails its own slippage floor.
     const sq = sellQuote(p.pools ?? p.pool, tokenCoins(await d.trade.vaultCoins(v), category), amount, v.params.maxSellBps);
     if (!sq) return `${w.label} holds none of this token.`;
-    if (sq.out <= 0n) return `Selling ${fmtInt(sq.tokens)} would not cover the network fee. Try a bigger %.`;
+    if (sq.out <= 0n) return `Selling ${fmtTokens(sq.tokens, await decOf(d, category))} would not cover the network fee. Try a bigger %.`;
     req = { vault: v.json, side, category, amount: amount.toString(), amountKind: 'bps', minOut: ((sq.out * BigInt(10_000 - slip)) / 10_000n).toString() };
   }
   const r = await d.trade.signer.trade(req);
   if (!r.ok) return `❌ Not traded: ${esc(explainFailure(r))}`;
   const name = esc(tokenLabel(d, category));
-  const m = await moneyFor(d, userId);
+  const [m, dec] = await Promise.all([moneyFor(d, userId), decOf(d, category)]);
   const forSats = `${bchShort(BigInt(r.sats))} ${U()}${esc(m.approx(BigInt(r.sats)))}`;
-  return `✅ ${r.side === 'buy' ? `Bought <b>${fmtInt(BigInt(r.tokens))}</b> ${name} for ${forSats}` : `Sold <b>${fmtInt(BigInt(r.tokens))}</b> ${name} for ${forSats}`} · ${esc(w.label)}\n${r.venues?.length ? `🧭 via ${esc(r.venues.join(' + '))}${r.txids && r.txids.length > 1 ? ` (${r.txids.length} txs)` : ''}\n` : ''}${r.partial ? '⚠️ Partly filled, the rest was not traded.\n' : ''}Fee ${r.minerFee} sats network${r.platformFee && r.platformFee !== '0' ? ` + ${r.platformFee} Minty (1%)` : ''}${r.protocolFee && r.protocolFee !== '0' ? ` + ${r.protocolFee} DEX` : ''} · price ${fmtPrice(r.priceBefore)} → ${fmtPrice(r.priceAfter)}${r.budgetSpent ? `\nBudget used today: ${bchShort(BigInt(r.budgetSpent))} ${U()}, ${r.budgetTrades} trades` : ''}\n<a href="${EXPLORER()}${r.txid}">View transaction</a>`;
+  return `✅ ${r.side === 'buy' ? `Bought <b>${fmtTokens(BigInt(r.tokens), dec)}</b> ${name} for ${forSats}` : `Sold <b>${fmtTokens(BigInt(r.tokens), dec)}</b> ${name} for ${forSats}`} · ${esc(w.label)}\n${r.venues?.length ? `🧭 via ${esc(r.venues.join(' + '))}${r.txids && r.txids.length > 1 ? ` (${r.txids.length} txs)` : ''}\n` : ''}${r.partial ? '⚠️ Partly filled, the rest was not traded.\n' : ''}Fee ${r.minerFee} sats network${r.platformFee && r.platformFee !== '0' ? ` + ${r.platformFee} Minty (1%)` : ''}${r.protocolFee && r.protocolFee !== '0' ? ` + ${r.protocolFee} DEX` : ''} · price ${fmtPrice(perWholeToken(r.priceBefore, dec))} → ${fmtPrice(perWholeToken(r.priceAfter, dec))}${r.budgetSpent ? `\nBudget used today: ${bchShort(BigInt(r.budgetSpent))} ${U()}, ${r.budgetTrades} trades` : ''}\n<a href="${EXPLORER()}${r.txid}">View transaction</a>`;
 }
 
 /** "0.005", "50%" (of free BCH / of the token held) or a token count -> a partial withdrawal. */
@@ -622,10 +642,12 @@ async function withdrawSomeFromText(d: UiDeps, userId: number, chatId: number, k
     const cat = s.withdrawCategory;
     if (!cat) return;
     const held = coins.filter(c => c.token?.category === cat && !c.token.nft).reduce((t, c) => t + c.token!.amount, 0n);
-    const n = pct ? (held * pct) / 10_000n : (/^\d{1,30}$/.test(text.replace(/[,_\s]/g, '')) ? BigInt(text.replace(/[,_\s]/g, '')) : 0n);
-    if (n <= 0n) { await d.io.send(chatId, '⚠️ Send a number of tokens or a percent like 25%'); return; }
+    // Typed in whole tokens (31,276.53 MINTY), sent in raw units.
+    const dec = await decOf(d, cat);
+    const n = pct ? (held * pct) / 10_000n : (parseTokenAmount(text, dec) ?? 0n);
+    if (n <= 0n) { await d.io.send(chatId, `⚠️ Send a number of tokens${dec ? ` (up to ${dec} decimals)` : ''} or a percent like 25%`); return; }
     what = { category: cat, tokens: n };
-    label = `${fmtInt(n)} ${esc(tokenLabel(d, cat))}`;
+    label = `${fmtTokens(n, dec)} ${esc(tokenLabel(d, cat))}`;
   }
   const wait = await d.io.send(chatId, `⏳ Withdrawing ${label} to <code>${esc(w.withdraw_address)}</code>…`);
   const r = await d.vault.withdrawSome(v, what);
@@ -662,8 +684,17 @@ async function createWallet(d: UiDeps, userId: number, chatId: number, address: 
   const w = d.wallets.add({ user_id: userId, network: d.network, withdraw_address: withdrawAddress, vault_address: d.vault.address(v), params_json: JSON.stringify(json), preset: draft.preset });
   s.draft = undefined;
   await d.io.edit(chatId, wait.message_id, `✅ <b>${esc(w.label)}</b> is ready and active.\n<code>${esc(w.vault_address)}</code>\n\nI'm sending its rescue file: with it, anyone can withdraw your funds to your address without Minty. Nothing secret in it.`);
-  await d.io.sendDocument(chatId, `${w.label}-rescue.json`, rescueText(d, w, v, genesisTxid), `${w.label} rescue file: get your funds out without Minty. Keep it.`);
-  await render(d, userId, chatId, await depositScreen(d, userId, w.id));
+  // The wallet exists now: a failed or slow rescue-file upload must not stop the
+  // flow (Telegram can time out an upload that still arrives). The file can be
+  // fetched again any time from 👛 Wallets.
+  try {
+    await d.io.sendDocument(chatId, `${w.label}-rescue.json`, rescueText(d, w, v, genesisTxid), `${w.label} rescue file: get your funds out without Minty. Keep it.`);
+  } catch (err) {
+    console.error('[ui] rescue file upload failed:', err);
+    await d.io.send(chatId, `⚠️ The rescue file may not have arrived. You can get it any time from 👛 Wallets → ${esc(w.label)}.`).catch(() => undefined);
+  }
+  // Straight to the main panel: balance, address to fund, and every action.
+  await render(d, userId, chatId, await homeScreen(d, userId));
 }
 
 async function createOrder(d: UiDeps, userId: number, chatId: number): Promise<string> {
@@ -688,10 +719,10 @@ async function createOrder(d: UiDeps, userId: number, chatId: number): Promise<s
     slippage_bps: L.kind === 'stop' ? STOP_SLIPPAGE_BPS : DEFAULT_SLIPPAGE_BPS, kind: L.kind,
     expires_at: new Date((d.now?.() ?? Date.now()) + ORDER_TTL_DAYS * 86_400_000).toISOString(),
   });
-  const m = await moneyFor(d, userId);
+  const [m, dec] = await Promise.all([moneyFor(d, userId), decOf(d, s.token.category)]);
   return L.kind === 'alert'
-    ? `✅ Alert #${id} set at ${esc(m.px(trigger))} (${L.triggerPct > 0 ? '+' : ''}${L.triggerPct}%).`
-    : `✅ Order #${id} set: ${L.kind === 'dip' ? 'buy' : 'sell'} at ${esc(m.px(trigger))} (${L.triggerPct > 0 ? '+' : ''}${L.triggerPct}%).`;
+    ? `✅ Alert #${id} set at ${esc(m.px(perWholeToken(trigger, dec)))} (${L.triggerPct > 0 ? '+' : ''}${L.triggerPct}%).`
+    : `✅ Order #${id} set: ${L.kind === 'dip' ? 'buy' : 'sell'} at ${esc(m.px(perWholeToken(trigger, dec)))} (${L.triggerPct > 0 ? '+' : ''}${L.triggerPct}%).`;
 }
 
 /**
@@ -950,8 +981,10 @@ export async function handleUiText(d: UiDeps, msg: TgMessage): Promise<boolean> 
   const now = d.now?.() ?? Date.now();
 
   if (s.pending && s.pending.expires > now) {
-    const kind = s.pending.kind;
+    const { kind, promptId } = s.pending;
     s.pending = undefined;
+    // Answered: remove the question so its grey input hint ("-15", "0.002"...) goes away.
+    if (promptId) await d.io.remove?.(chatId, promptId).catch(() => undefined);
     if (kind === 'withdrawAddress') { await createWallet(d, userId, chatId, text); return true; }
     if (kind === 'withdrawSats' || kind === 'withdrawTokens') { await withdrawSomeFromText(d, userId, chatId, kind, text); return true; }
     if (kind === 'buyAmount' || kind === 'limitBuyAmount') {

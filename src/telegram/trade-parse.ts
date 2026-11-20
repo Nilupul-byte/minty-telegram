@@ -76,3 +76,33 @@ export function fmtInt(n: bigint): string {
 export function shortCat(c: string): string {
   return `${c.slice(0, 8)}…`;
 }
+
+/**
+ * Token amounts: everything internal (orders, the signer, the chain) is in raw
+ * units; people read and type whole tokens. MINTY has 2 decimals, so
+ * 3127653 raw = "31,276.53".
+ */
+export function fmtTokens(raw: bigint, decimals: number): string {
+  if (decimals <= 0) return fmtInt(raw);
+  const neg = raw < 0n;
+  const a = neg ? -raw : raw;
+  const unit = 10n ** BigInt(decimals);
+  const frac = (a % unit).toString().padStart(decimals, '0').replace(/0+$/, '');
+  return `${neg ? '-' : ''}${fmtInt(a / unit)}${frac ? `.${frac}` : ''}`;
+}
+
+/** "31,276.53" / "1500" -> raw units; null if invalid, not positive, or more decimals than the token has. */
+export function parseTokenAmount(text: string, decimals: number): bigint | null {
+  const t = text.replace(/[,_\s]/g, '');
+  const m = /^(\d{1,30})(?:\.(\d+))?$/.exec(t);
+  if (!m) return null;
+  const frac = m[2] ?? '';
+  if (frac.length > decimals) return null;
+  const raw = BigInt(m[1]) * 10n ** BigInt(decimals) + (frac ? BigInt(frac.padEnd(decimals, '0')) : 0n);
+  return raw > 0n ? raw : null;
+}
+
+/** Price per raw unit (what pools, orders and the signer use) -> per whole token, for display and typed prices. */
+export function perWholeToken(satsPerRaw: number, decimals: number): number {
+  return satsPerRaw * 10 ** decimals;
+}

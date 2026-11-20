@@ -81,11 +81,10 @@ function extraScript(e: ExtraPool): PoolScriptRef {
 export async function medianTimePastOf(provider: ElectrumNetworkProvider): Promise<number> {
   const rpc = provider as unknown as Rpc;
   const tip = await provider.getBlockHeight();
-  const times: number[] = [];
-  for (let h = tip - 10; h <= tip; h++) {
-    const hex = await rpc.performRequest('blockchain.block.header', h) as string;
-    times.push(Buffer.from(hex.slice(136, 144), 'hex').readUInt32LE(0));
-  }
+  // All 11 headers at once: one round trip instead of 11 (~2 s saved per trade from Amsterdam).
+  const heights = Array.from({ length: 11 }, (_, i) => tip - 10 + i);
+  const headers = await Promise.all(heights.map(h => rpc.performRequest('blockchain.block.header', h) as Promise<string>));
+  const times = headers.map(hex => Buffer.from(hex.slice(136, 144), 'hex').readUInt32LE(0));
   times.sort((a, b) => a - b);
   return times[5];
 }
@@ -204,6 +203,39 @@ export class Market {
   }
 
   private infoCache = new Map<string, { at: number; info: TokenInfo | null }>();
+  private metaCache = new Map<string, { at: number; meta: TokenMeta }>();
+  private metaInflight = new Map<string, Promise<TokenMeta>>();
+
+  /**
+   * Decimals + icon for a token (cached 24 h; they practically never change).
+   * Filled for free by tokenInfo(), which reads the same indexer record.
+   * Indexer down or token unknown: decimals 0 (raw units), retried after 5 min.
+   */
+  async meta(category: string): Promise<TokenMeta> {
+    const hit = this.metaCache.get(category);
+    if (hit && Date.now() - hit.at < 24 * 3600_000) return hit.meta;
+    const running = this.metaInflight.get(category);
+    if (running) return running;
+    const job = (async () => {
+      try {
+        const r = await fetch(`${CAULDRON_INDEXER[this.network]}/tokens/list_cached_by_ids?ids=${category}`, { signal: AbortSignal.timeout(8_000) });
+        const list = (r.ok ? await r.json() : []) as IndexerToken[];
+        const m = list.find(t => t.token_id === category);
+        const meta = metaFromIndexer(m);
+        // Unknown to the indexer: keep 0 decimals but look again in 5 min.
+        this.metaCache.set(category, { at: m ? Date.now() : Date.now() - 24 * 3600_000 + 5 * 60_000, meta });
+        return meta;
+      } catch {
+        const meta = { decimals: 0, icon: null };
+        this.metaCache.set(category, { at: Date.now() - 24 * 3600_000 + 5 * 60_000, meta });
+        return meta;
+      } finally {
+        this.metaInflight.delete(category);
+      }
+    })();
+    this.metaInflight.set(category, job);
+    return job;
+  }
 
   /**
    * Token facts from Cauldron's indexer (cached 60 s): name/symbol if the token
@@ -220,9 +252,12 @@ export class Market {
         fetch(`${CAULDRON_INDEXER[this.network]}/pool/active?token=${category}`, { signal: AbortSignal.timeout(8_000) }).then(r => (r.ok ? r.json() : { active: [] })) as Promise<{ active?: Array<{ sats: number }> }>,
       ]);
       const m = meta.find(t => t.token_id === category);
+      const tm = metaFromIndexer(m);
+      if (m) this.metaCache.set(category, { at: Date.now(), meta: tm });
       const active = pools.active ?? [];
       const hasName = m && m.display_name && m.display_name !== category;
       info = {
+        ...tm,
         name: hasName ? m!.display_name : null,
         symbol: m?.display_symbol || null,
         change24hPct: m ? m.change_24h_bp / 100 : null,
@@ -249,9 +284,28 @@ export class Market {
 interface IndexerToken {
   token_id: string; display_name: string; display_symbol: string;
   change_24h_bp: number; change_7d_bp: number; first_pool_ts: number;
+  bcmr?: { token?: { decimals?: unknown }; uris?: { icon?: unknown } } | null;
 }
 
-export interface TokenInfo {
+/** Display facts from a token's published metadata (BCMR), as the indexer serves it. */
+export interface TokenMeta {
+  /** Decimal places for display (raw units / 10^decimals). 0 when unknown. */
+  decimals: number;
+  /** https icon URL from the metadata, or null. */
+  icon: string | null;
+}
+
+/** Validates indexer metadata: decimals 0..18, icon only as a plain https URL. */
+export function metaFromIndexer(t: IndexerToken | undefined): TokenMeta {
+  const d = t?.bcmr?.token?.decimals;
+  const icon = t?.bcmr?.uris?.icon;
+  return {
+    decimals: typeof d === 'number' && Number.isInteger(d) && d >= 0 && d <= 18 ? d : 0,
+    icon: typeof icon === 'string' && icon.length <= 500 && /^https:\/\/[^\s"'<>]+$/.test(icon) ? icon : null,
+  };
+}
+
+export interface TokenInfo extends TokenMeta {
   name: string | null;
   symbol: string | null;
   change24hPct: number | null;

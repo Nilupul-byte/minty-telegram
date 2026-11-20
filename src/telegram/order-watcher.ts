@@ -18,11 +18,13 @@ const armed = new Map<number, number>();
 /** Test helper. */
 export function resetArmed() { armed.clear(); }
 
+/** Display decimals for notices (raw units stay internal). */
+const decOfOrder = async (d: { tokenMeta?: TradeDeps['tokenMeta'] }, c: string) => (await d.tokenMeta?.(c).catch(() => null))?.decimals ?? 0;
 const RETRYABLE = new Set(['slippage', 'signer_unreachable', 'broadcast_failed', 'no_pool', 'daily_limit', 'budget', 'locktime', 'stale_coin', 'no_state', 'paused', 'wallet_rate']);
 
 const tokenName = (d: Pick<WatcherDeps, 'tokens'>, c: string) => d.tokens.list.find(t => t.category === c)?.name ?? c.slice(0, 8);
 
-export interface WatcherDeps extends Pick<TradeDeps, 'tokens' | 'price' | 'quote' | 'vaultCoins' | 'signer'> {
+export interface WatcherDeps extends Pick<TradeDeps, 'tokens' | 'price' | 'quote' | 'vaultCoins' | 'signer' | 'tokenMeta'> {
   open(): TelegramOrderRow[];
   update(id: number, patch: { status?: TelegramOrderRow['status']; note?: string | null; txid?: string | null }): void;
   /** The order's wallet (orders made before multi-wallet have none: use the active one). */
@@ -44,7 +46,7 @@ export async function runOrderTick(d: WatcherDeps): Promise<{ checked: number; f
   for (const o of orders) {
     if (Date.parse(o.expires_at) <= now) {
       d.update(o.id, { status: 'expired', note: null });
-      await d.notify(o.chat_id, `Order expired: ${orderLine(d.tokens, o)}`).catch(() => undefined);
+      await d.notify(o.chat_id, `Order expired: ${orderLine(d.tokens, o, undefined, await decOfOrder(d, o.category))}`).catch(() => undefined);
       continue;
     }
     if (busyUsers.has(`${o.user_id}:${o.wallet_id ?? 0}`) || !d.signer) continue;
@@ -96,7 +98,7 @@ export async function runOrderTick(d: WatcherDeps): Promise<{ checked: number; f
       armed.delete(o.id);
       filled++;
       d.update(o.id, { status: 'filled', note: null, txid: r.txid });
-      await d.notify(o.chat_id, `Order #${o.num} filled (${o.kind} ${tokenName(d, o.category)}). ${tradeDoneText(d.tokens, r)}`).catch(() => undefined);
+      await d.notify(o.chat_id, `Order #${o.num} filled (${o.kind} ${tokenName(d, o.category)}). ${tradeDoneText(d.tokens, r, await decOfOrder(d, o.category))}`).catch(() => undefined);
       // Prices moved: re-read next time this token comes up.
       prices.delete(o.category);
     } else if (RETRYABLE.has(r.code)) {

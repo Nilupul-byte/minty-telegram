@@ -13,3 +13,4 @@ NOTES.md
 .env.*
 !.env.example
 !.env.signer.example
+.railway-mainnet/

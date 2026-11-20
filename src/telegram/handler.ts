@@ -48,11 +48,22 @@ export interface HandlerDeps {
 // double-tapped /withdraw confirm would otherwise race two sweeps of the same
 // coins. Queued, not rejected: Telegram redelivers a backlog (e.g. after the
 // webhook was down) as a burst of parallel requests, and each one must run.
+//
+// Watchdog: a job that never settles (e.g. a request on a dead connection)
+// must not freeze that user forever. After QUEUE_WAIT_MS the next job runs
+// anyway. That is far longer than any real job (calls carry their own
+// timeouts), so it only fires on a hang. Seen live on mainnet 2026-11-21.
 const vaultQueue = new Map<number, Promise<void>>();
+export const QUEUE_WAIT_MS = 120_000;
 
-function enqueueForUser(userId: number, job: () => Promise<void>): Promise<void> {
+export function enqueueForUser(userId: number, job: () => Promise<void>, waitMs = QUEUE_WAIT_MS): Promise<void> {
   const prev = vaultQueue.get(userId) ?? Promise.resolve();
-  const next = prev.then(job, job);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const watchdog = new Promise<void>(resolve => {
+    timer = setTimeout(() => { console.error(`[telegram] user ${userId}: previous job still running after ${waitMs / 1000}s, not waiting any longer`); resolve(); }, waitMs);
+  });
+  const ready = Promise.race([prev.then(() => undefined, () => undefined), watchdog]).finally(() => clearTimeout(timer));
+  const next = ready.then(job);
   vaultQueue.set(userId, next);
   void next.finally(() => { if (vaultQueue.get(userId) === next) vaultQueue.delete(userId); });
   return next;
@@ -82,6 +93,7 @@ Trading from chat (a personal non-custodial vault) is in development and not liv
   disabled: `OK, I'll stay quiet in this group. An admin can turn me back on with /minty_on.`,
   enabled: `I'm on in this group. Tag me with a BCH question any time.`,
   unknownDm: `I don't know that command. Just ask me a question about BCH.`,
+  uiError: `Something went wrong on my side. Send /start to pick up where you left off.`,
   get vaultTestDm() { return net().testCoins ? `\n\nVault test (chipnet, test coins only): /vault` : `\n\nYour Smart Wallet: /vault`; },
   get tradingDm() {
     const t = net().testCoins ? 'TEST' : 'TOKEN';
@@ -236,7 +248,7 @@ export async function handleUpdate(update: TgUpdate, deps: HandlerDeps): Promise
         return route.kind === 'command' ? await handleUiCommand(ui, msg, route.command, route.args) : await handleUiText(ui, msg);
       } catch (err) {
         console.error('[telegram] UI failed:', err);
-        await reply(deps, msg, VAULT_TEXT.chainError).catch(() => undefined);
+        await reply(deps, msg, TEXT.uiError).catch(() => undefined);
         return true;
       }
     });

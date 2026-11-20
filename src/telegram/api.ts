@@ -6,6 +6,8 @@ import { truncateForTelegram } from './routing.js';
 
 const API_BASE = 'https://api.telegram.org';
 const TIMEOUT_MS = 10_000;
+/** File uploads (rescue files) take longer than plain calls; a timeout here can still mean it arrived. */
+const UPLOAD_TIMEOUT_MS = 30_000;
 
 export class TelegramApiError extends Error {
   constructor(public method: string, public code: number | undefined, description: string) {
@@ -87,7 +89,7 @@ export async function sendDocument(chatId: number, filename: string, content: st
   if (caption) form.set('caption', truncateForTelegram(caption).slice(0, 1024));
   let res: Response;
   try {
-    res = await fetch(`${API_BASE}/bot${token()}/sendDocument`, { method: 'POST', body: form, signal: AbortSignal.timeout(TIMEOUT_MS) });
+    res = await fetch(`${API_BASE}/bot${token()}/sendDocument`, { method: 'POST', body: form, signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS) });
   } catch (err) {
     throw new TelegramApiError('sendDocument', undefined, err instanceof Error ? err.name : 'network error');
   }
@@ -108,7 +110,11 @@ export interface PanelOptions {
   keyboard?: InlineKeyboard;
   /** Ask the user to type a reply (custom amount, address...). */
   forceReply?: { placeholder: string };
+  /** Image URL shown as a small preview above the text (token icon). */
+  preview?: string | null;
 }
+
+const previewOptions = (o: PanelOptions) => (o.preview ? { url: o.preview, prefer_small_media: true, show_above_text: true } : { is_disabled: true });
 
 function replyMarkup(o: PanelOptions, plain = false) {
   if (o.forceReply) return { force_reply: true, input_field_placeholder: o.forceReply.placeholder.slice(0, 64) };
@@ -128,7 +134,7 @@ export async function sendPanel(chatId: number, html: string, o: PanelOptions = 
       chat_id: chatId,
       text: truncateForTelegram(html),
       parse_mode: 'HTML',
-      link_preview_options: { is_disabled: true },
+      link_preview_options: previewOptions(o),
       ...(markup ? { reply_markup: markup } : {}),
     });
   };
@@ -150,7 +156,7 @@ export async function editPanel(chatId: number, messageId: number, html: string,
       message_id: messageId,
       text: truncateForTelegram(html),
       parse_mode: 'HTML',
-      link_preview_options: { is_disabled: true },
+      link_preview_options: previewOptions(o),
       ...(markup ? { reply_markup: markup } : {}),
     });
   };

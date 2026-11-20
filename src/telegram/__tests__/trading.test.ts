@@ -97,6 +97,16 @@ const cmd = (deps: TradeDeps, command: string, args = '', v: UserVault | null = 
   handleTradeCommand(deps, { userId: 1, chatId: 1, command, args, vault: v });
 
 describe('trade commands', () => {
+  it('a token with decimals: quotes in whole tokens, @price per whole token (stored per raw unit)', async () => {
+    const { deps, orders } = makeDeps({ tokenMeta: async () => ({ decimals: 2, icon: null }) });
+    const q = await cmd(deps, 'buy', 'TEST 0.001');
+    expect(q).toMatch(/about [\d,]+\.\d+ TEST/); // whole tokens, with decimals
+    expect(q).toMatch(/Price 520/); // 5.2 sats per raw unit = 520 per whole token
+    const r = await cmd(deps, 'limit', 'buy TEST 0.001 @400');
+    expect(r).toContain('at or below 400 sats');
+    expect(orders.at(-1)!.trigger_price).toBeCloseTo(4); // what the watcher compares with pool prices
+  });
+
   it('/buy quotes, and only /confirm sends the intent to the signer', async () => {
     const { deps, signer } = makeDeps();
     const q = await cmd(deps, 'buy', 'TEST 0.001');

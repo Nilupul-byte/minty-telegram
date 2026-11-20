@@ -158,6 +158,21 @@ describe('home and wallet creation', () => {
     expect(w.created).toEqual([DEFAULT_GUARDRAILS]);
     expect(w.wallets.map(x => [x.label, x.preset, x.withdraw_address])).toEqual([['W1', 'default', ADDR]]);
     expect(w.docs).toEqual(['W1-rescue.json']);
+    // then straight to the main panel, no /start needed
+    expect(w.sent.at(-1)?.html).toContain('W1');
+    expect(JSON.stringify(w.sent.at(-1)?.keyboard)).toMatch(/🟢 Buy[\s\S]*📥 Deposit/);
+  });
+
+  it('a slow or failed rescue-file upload does not break wallet creation', async () => {
+    const w = world();
+    w.d.io.sendDocument = async () => { throw new Error('Telegram sendDocument failed: TimeoutError'); };
+    await tap(w.d, 'w:n');
+    await tap(w.d, 'w:nd');
+    await tap(w.d, 'w:e');
+    expect(await say(w.d, ADDR)).toBe(true);
+    expect(w.wallets.map(x => x.label)).toEqual(['W1']);
+    expect(w.sent.some(m => m.html.includes('rescue file may not have arrived'))).toBe(true);
+    expect(JSON.stringify(w.sent.at(-1)?.keyboard)).toMatch(/🟢 Buy[\s\S]*📥 Deposit/);
   });
 
   it('🛠 Custom: buttons set each guardrail, an invalid combo blocks Continue, saved address reused', async () => {
@@ -201,6 +216,29 @@ describe('token dashboard', () => {
     expect(rows[0].map(b => [b.text, b.style])).toEqual([['🟢 0.001', 'success'], ['🟢 0.005', 'success'], ['🟢 0.01', 'success'], ['🟢 X', 'success']]);
     expect(rows.at(-1)!.map(b => [b.text, b.style])).toEqual([['⬅️', 'primary'], ['🔄', 'primary'], ['🗑', 'danger']]);
     expect(rows.flat().some(b => b.text.startsWith('🔴'))).toBe(false); // nothing held, no sell row
+  });
+
+  it('a token with decimals shows whole tokens and per-token prices, with its icon above the card', async () => {
+    const w = await withWallet();
+    w.d.trade.tokenMeta = async () => ({ decimals: 2, icon: 'https://meta.example.com/i.webp' });
+    w.d.trade.iconFor = (_c, own) => own;
+    const stateCategory = JSON.parse(w.wallets[0].params_json).stateCategory as string;
+    w.balances.set(stateCategory, { sats: 1_000_000n, tokens: [{ category: TEST, amount: 3_127_653n, nft: false }] });
+    await say(w.d, TEST);
+    const panel = w.sent.at(-1)! as { html: string; preview?: string };
+    expect(panel.html).toContain('<b>31,276.53</b>');
+    expect(panel.html).toContain('Price: <b>500 sats</b>'); // 5 sats per raw unit = 500 per whole token
+    expect(panel.preview).toBe('https://meta.example.com/i.webp');
+  });
+
+  it('answering a question deletes it, clearing the grey input hint', async () => {
+    const w = await withWallet();
+    await say(w.d, TEST);
+    await tap(w.d, 't:x');
+    const promptId = 100 + w.sent.length; // ids count up with every sent message
+    expect(w.sent.at(-1)?.forceReply).toBeTruthy();
+    await say(w.d, '0.002');
+    expect(w.removed).toContain(promptId);
   });
 
   it('💱 display currency: Settings picks it, screens show fiat with a mainnet-rate note, orders stay in sats', async () => {
@@ -305,7 +343,7 @@ describe('token dashboard', () => {
 
   it('the card shows market, pool and token info from the indexer', async () => {
     const w = await withWallet();
-    w.d.trade.tokenInfo = async () => ({ name: 'Test Token', symbol: 'TST', change24hPct: 3.1, change7dPct: -12.6, poolCount: 2, liquiditySats: 5_000_000n, listedAt: Date.now() - 9 * 86_400_000 });
+    w.d.trade.tokenInfo = async () => ({ decimals: 0, icon: null, name: 'Test Token', symbol: 'TST', change24hPct: 3.1, change7dPct: -12.6, poolCount: 2, liquiditySats: 5_000_000n, listedAt: Date.now() - 9 * 86_400_000 });
     await say(w.d, TEST);
     const html = w.sent.at(-1)!.html;
     expect(html).toContain('<b>TST</b> | Test Token / <b>tBCH</b>');
@@ -317,13 +355,13 @@ describe('token dashboard', () => {
 
   it('warns about missing metadata and thin liquidity; an unindexed pool uses the chain', async () => {
     const w = await withWallet();
-    w.d.trade.tokenInfo = async () => ({ name: null, symbol: null, change24hPct: null, change7dPct: null, poolCount: 0, liquiditySats: 0n, listedAt: null });
+    w.d.trade.tokenInfo = async () => ({ decimals: 0, icon: null, name: null, symbol: null, change24hPct: null, change7dPct: null, poolCount: 0, liquiditySats: 0n, listedAt: null });
     await say(w.d, TEST);
     let html = w.sent.at(-1)!.html;
     expect(html).toContain('Liq: <b>0.1 tBCH</b> | on-chain');
     expect(html).toContain('check the id');
     expect(html).not.toContain('24h');
-    w.d.trade.tokenInfo = async () => ({ name: null, symbol: null, change24hPct: 0, change7dPct: 0, poolCount: 1, liquiditySats: 100_000n, listedAt: null });
+    w.d.trade.tokenInfo = async () => ({ decimals: 0, icon: null, name: null, symbol: null, change24hPct: 0, change7dPct: 0, poolCount: 1, liquiditySats: 100_000n, listedAt: null });
     await tap(w.d, 't:r');
     html = w.edits.at(-1)!.html;
     expect(html).toContain('Thin liquidity');

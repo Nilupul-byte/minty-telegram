@@ -59,6 +59,12 @@ One process = one network. `src/network.ts` holds the gate and the labels:
 - Token list: `SIGNER_ALLOWLIST` (current, given to new wallets) must equal the bot's `VAULT_ALLOWLIST`, same order. Each wallet stores the list's root on-chain for life, so when the list changes, move the old one into `SIGNER_ALLOWLIST_PREVIOUS` (`;` between lists) or its Top-list wallets stop trading (`allowlist_mismatch`; withdraw still works). Default (any-token) wallets aren't affected.
 - Deploy: a separate Railway project (own signer, bot, volumes, answer service) so chipnet keeps running. New bot token from @BotFather.
 
+## Token decimals and icons
+
+- Everything internal is in raw token units (pool math, orders, triggers, the signer). Screens show whole tokens and prices per whole token using the token's published decimals (`market.meta()`: Cauldron indexer BCMR, cached 24 h, 0 when unknown). Typed inputs that are absolute (`/limit … @price`, "withdraw some tokens") are converted back to raw.
+- The trade panel shows the token's icon as a small link preview above the card (Telegram fetches the image). For the reviewed list the bot keeps its own copies on the volume (`<db dir>/icons`, served at `/icons/<category>.<ext>`), fetched in the background: https only, no redirects, no internal or IP hosts, raster images only (never SVG), max 512 KB.
+- The 12 reviewed tokens' pool lists and metadata are refreshed every 4 min in the background, so their panels open without the cold lookup.
+
 ## Going live
 
 1. BotFather: create the bot, `/setprivacy` → Disable (needed for @mentions, see above), `/setjoingroups` as wanted.
