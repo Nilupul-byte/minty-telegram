@@ -56,6 +56,7 @@ One process = one network. `src/network.ts` holds the gate and the labels:
 - `net()` gives the coin label (tBCH/BCH), address prefix (bchtest/bitcoincash), explorer and the welcome-screen risk note. Withdrawal addresses must be on the bot's network (`parseWithdrawAddress(addr, network)`); the signer refuses a fee address of the wrong network.
 - Mainnet pool discovery scans the chain (every Cauldron + Guanaco script) on top of Cauldron's mainnet indexer; `VAULT_EXTRA_POOLS` isn't needed there.
 - Secrets: `npx tsx scripts/mainnet-secrets.ts` writes `.env.signer.mainnet` + `.env.mainnet` (git-ignored, mode 600, never overwritten) and prints the operator address to fund. Back up `SIGNER_MASTER_SECRET` offline.
+- Token list: `SIGNER_ALLOWLIST` (current, given to new wallets) must equal the bot's `VAULT_ALLOWLIST`, same order. Each wallet stores the list's root on-chain for life, so when the list changes, move the old one into `SIGNER_ALLOWLIST_PREVIOUS` (`;` between lists) or its Top-list wallets stop trading (`allowlist_mismatch`; withdraw still works). Default (any-token) wallets aren't affected.
 - Deploy: a separate Railway project (own signer, bot, volumes, answer service) so chipnet keeps running. New bot token from @BotFather.
 
 ## Going live

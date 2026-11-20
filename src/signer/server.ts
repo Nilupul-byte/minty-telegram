@@ -28,7 +28,7 @@ import { DEFAULT_GUARDRAILS, guardrailsFromJson, validateGuardrails, type Guardr
 import { makeKeyRing } from './keys.js';
 import { Ledger } from './ledger.js';
 import { breakerLimitsFromEnv, CircuitBreaker } from './breaker.js';
-import { checkTradeRequest, DailyCounter, type SignerPolicy, type TradeRequest, type TradeResult } from './policy.js';
+import { checkTradeRequest, DailyCounter, parseAllowlists, type SignerPolicy, type TradeRequest, type TradeResult } from './policy.js';
 import { netInfo, parseNetwork } from '../network.js';
 
 config({ path: process.env.SIGNER_ENV_FILE ?? '.env.signer' });
@@ -55,9 +55,12 @@ const secret = must('SIGNER_SHARED_SECRET');
 if (secret.length < 32) { console.error('[signer] SIGNER_SHARED_SECRET must be at least 32 chars'); process.exit(1); }
 const PORT = Number(process.env.SIGNER_PORT ?? 3100);
 
-const parseList = (x: string) => x.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
-const allowlists = [parseList(must('SIGNER_ALLOWLIST'))];
-for (const l of allowlists) allowlistRoot(l); // validates each list (size, duplicates)
+// Current list first (new wallets), then older ones so their wallets keep trading (see parseAllowlists).
+let allowlists: string[][];
+try { allowlists = parseAllowlists(must('SIGNER_ALLOWLIST'), process.env.SIGNER_ALLOWLIST_PREVIOUS ?? ''); } catch (err) {
+  console.error(`[signer] SIGNER_ALLOWLIST / SIGNER_ALLOWLIST_PREVIOUS: ${(err as Error).message}`);
+  process.exit(1);
+}
 const allowlist = allowlists[0];
 const policy: SignerPolicy = {
   tradingPubkeyHex: binToHex(signer.getPublicKey()),
@@ -472,7 +475,7 @@ const server = createServer(async (req, res) => {
 // Localhost only: the bot talks to the signer on the same machine/private network.
 server.listen(PORT, process.env.SIGNER_HOST ?? '127.0.0.1', () => {
   console.log(`=== Minty signer on ${process.env.SIGNER_HOST ?? '127.0.0.1'}:${PORT} (${NETWORK}) ===`);
-  console.log(`[signer] operator key ${policy.tradingPubkeyHex}, allowlist ${allowlist.length} token(s), max buy ${policy.maxBuySats} sats`);
+  console.log(`[signer] operator key ${policy.tradingPubkeyHex}, allowlist ${allowlist.length} token(s) + ${allowlists.length - 1} older list(s), max buy ${policy.maxBuySats} sats`);
   console.log(`[signer] operator wallet (funds v1 vault creation): ${operatorAddress}`);
   console.log(`[signer] platform fee ${Number(feeBps) / 100}% -> ${feeAddress}`);
   console.log('[signer] trading keys: one per wallet, derived from SIGNER_MASTER_SECRET');

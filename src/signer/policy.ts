@@ -77,6 +77,27 @@ export function checkTradeRequest(req: TradeRequest, policy: SignerPolicy, daily
   return { ok: true, vault, allowlist };
 }
 
+/**
+ * The signer's token lists: the current one first (new wallets get it), then
+ * every earlier one, so wallets created with an older list keep trading after
+ * the list changes. A wallet's list is fixed on-chain (its allowlistRoot);
+ * the signer matches it by root. `previous` = SIGNER_ALLOWLIST_PREVIOUS:
+ * older lists separated by ';', each comma-separated. Never drop a list that
+ * live "Top list" wallets were made with.
+ */
+export function parseAllowlists(current: string, previous = ''): string[][] {
+  const one = (x: string) => x.split(',').map(c => c.trim().toLowerCase()).filter(Boolean);
+  const lists = [one(current), ...previous.split(';').map(one).filter(l => l.length > 0)];
+  const roots = new Set<string>();
+  for (const l of lists) {
+    if (l.some(c => !/^[0-9a-f]{64}$/.test(c))) throw new Error('allowlist entries must be 64-hex token categories');
+    const r = binToHex(allowlistRoot(l)); // also checks size and duplicates
+    if (roots.has(r)) throw new Error('the same allowlist is listed twice');
+    roots.add(r);
+  }
+  return lists;
+}
+
 export function policyRoot(list: string[]): string {
   return binToHex(allowlistRoot(list));
 }

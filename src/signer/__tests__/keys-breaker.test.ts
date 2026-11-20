@@ -6,7 +6,7 @@ import path from 'node:path';
 import { binToHex, hexToBin, secp256k1 } from '@bitauth/libauth';
 import { deriveWalletPrivateKey, makeKeyRing } from '../keys.js';
 import { CircuitBreaker } from '../breaker.js';
-import { checkTradeRequest, DailyCounter, type SignerPolicy } from '../policy.js';
+import { checkTradeRequest, DailyCounter, parseAllowlists, type SignerPolicy } from '../policy.js';
 import { paramsToJson } from '../../vault/vendor/wallet.js';
 import { allowlistRoot } from '../../vault/vendor/allowlist.js';
 
@@ -51,6 +51,32 @@ describe('per-wallet trading keys', () => {
     const req = (v: ReturnType<typeof vault>) => checkTradeRequest({ vault: v, side: 'buy', category: CAT_A, amount: '1000', minOut: '1' }, policy, new DailyCounter());
     expect(req(vault(ring.walletPubkey(CAT_B), CAT_B)).ok).toBe(true);
     expect(req(vault(ring.walletPubkey(CAT_B), CAT_A))).toMatchObject({ ok: false, code: 'not_my_vault' });
+  });
+});
+
+describe('allowlists (current + previous)', () => {
+  const ring = makeKeyRing({ masterHex: MASTER, network: 'chipnet' });
+  const vault = (list: string[]) => paramsToJson({
+    withdrawLockingBytecode: hexToBin('76a914' + '11'.repeat(20) + '88ac'), stateCategory: CAT_B, tradingKey: ring.walletPubkey(CAT_B),
+    allowlistRoot: allowlistRoot(list), allowAnyToken: false, maxTradeLossSats: 5_000_000n, maxSellBps: 10_000n,
+    maxWithdrawFee: 4000n, maxLossPerWindowSats: 25_000_000n, maxTradesPerWindow: 200n, windowSeconds: 86_400n,
+  });
+  const check = (lists: string[][], list: string[], category: string) => checkTradeRequest(
+    { vault: vault(list), side: 'buy', category, amount: '1000', minOut: '1' },
+    { tradingPubkeyHex: '00', allowlists: lists, maxBuySats: 10n ** 9n, maxTradesPerVaultPerDay: 500, controls: p => ring.controls(p) }, new DailyCounter());
+
+  it('a Top-list wallet made with an older list keeps trading when that list is kept as previous', () => {
+    const lists = parseAllowlists(`${CAT_B}`, `${CAT_A}`);
+    expect(lists).toEqual([[CAT_B], [CAT_A]]);
+    expect(check(lists, [CAT_A], CAT_A)).toMatchObject({ ok: true, allowlist: [CAT_A] }); // its own (old) list, for the proof
+    expect(check(lists, [CAT_A], CAT_B)).toMatchObject({ ok: false, code: 'not_allowed' }); // still bound to its own list
+    expect(check(parseAllowlists(`${CAT_B}`), [CAT_A], CAT_A)).toMatchObject({ ok: false, code: 'allowlist_mismatch' }); // old list dropped
+  });
+  it('parses several previous lists and refuses bad input', () => {
+    expect(parseAllowlists(`${CAT_A}`, ` ${CAT_B} ; ${CAT_A},${CAT_B} ;`)).toHaveLength(3);
+    expect(() => parseAllowlists(`${CAT_A}`, `${CAT_A}`)).toThrow(/twice/);
+    expect(() => parseAllowlists('nothex')).toThrow(/64-hex/);
+    expect(() => parseAllowlists('')).toThrow();
   });
 });
 
