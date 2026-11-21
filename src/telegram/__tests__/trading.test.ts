@@ -1,9 +1,10 @@
+import type { TradeResult } from '../../signer/policy.js';
 // Trading commands, limit-order watcher, and signer policy. No network: the
 // market, signer and order store are fakes; the pool math is the real one.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { hexToBin } from '@bitauth/libauth';
 import { parseBchAmount, parsePercent, parseTrigger, parseLevels, fmtBch } from '../trade-parse.js';
-import { handleTradeCommand, resolveToken, orderMinOut, triggered, type TradeDeps, type UserVault } from '../trade-commands.js';
+import { handleTradeCommand, orderMinOutFor, resolveToken, triggered, type TradeDeps, type UserVault } from '../trade-commands.js';
 import { runOrderTick, resetArmed, type WatcherDeps } from '../order-watcher.js';
 import { quote, planOrder, sellQuote, sellSizes } from '../../vault/market.js';
 import { checkTradeRequest, DailyCounter, type SignerPolicy, type TradeRequest } from '../../signer/policy.js';
@@ -74,7 +75,15 @@ function pool(sats: bigint, tokens: bigint): Pool {
 function makeDeps(over: Partial<TradeDeps> = {}) {
   const orders: TelegramOrderRow[] = [];
   let id = 0;
-  const signer = { trade: vi.fn(async (req: TradeRequest) => ({ ok: true as const, txid: 'ab'.repeat(32), side: req.side, category: req.category, tokens: '1000', sats: req.side === 'buy' ? req.amount : '5000', minerFee: '1200', vaultSatsDelta: '-1', priceBefore: 5, priceAfter: 5.1 })) };
+  let coinN = 0;
+  const signer = { trade: vi.fn(async (req: TradeRequest) => ({ ok: true as const, txid: 'ab'.repeat(32), side: req.side, category: req.category, tokens: '1000', sats: req.side === 'buy' ? req.amount : '5000', minerFee: '1200', vaultSatsDelta: '-1', priceBefore: 5, priceAfter: 5.1 })) ,
+    placeOrder: vi.fn(async (req: { side: 'buy' | 'sell'; category: string; amount: string; minOut: string }) => ({
+      ok: true as const, platformFee: '0', minerFee: '500', budgetSpent: '0', budgetTrades: '1',
+      orders: [{ side: req.side, category: req.category, minOut: req.minOut, minCoinSats: '3000', maxFee: '1000', refundDelay: '144', txid: (++coinN).toString(16).padStart(64, '0'), vout: 2, satoshis: req.side === 'buy' ? req.amount : '2000', ...(req.side === 'sell' ? { tokens: '5000' } : {}) }],
+    })),
+    fillOrder: vi.fn(async (_v: unknown, c: { side: 'buy' | 'sell'; category: string }) => ({ ok: true as const, txid: 'cd'.repeat(32), side: c.side, category: c.category, tokens: '1000', sats: '5000', minerFee: '800', vaultSatsDelta: '-1', priceBefore: 5, priceAfter: 5 }) as TradeResult),
+    cancelOrder: vi.fn(async () => ({ ok: true as const, txid: 'ef'.repeat(32) }) as { ok: true; txid: string } | { ok: false; code: string; message: string }),
+  };
   let p = pool(5_200_000n, 1_000_000n);
   const deps: TradeDeps = {
     tokens: { list: [{ category: TEST, name: 'TEST' }, { category: BIG, name: null }] },
@@ -139,43 +148,54 @@ describe('trade commands', () => {
     expect(await cmd({ ...deps, signer: null }, 'buy', 'TEST 0.001')).toContain('not switched on');
   });
 
-  it('/dip makes one buy order per level below the price, /tp one sell per level above', async () => {
-    const { deps, orders } = makeDeps();
-    await cmd(deps, 'dip', 'TEST 0.001 10,25,50');
+  it('/dip places one on-chain buy order per level below the price, /tp one take-profit per level above', async () => {
+    const { deps, orders, signer } = makeDeps();
+    expect(await cmd(deps, 'dip', 'TEST 0.001 10,25,50')).toContain('(on-chain)');
     expect(orders.map(o => [o.side, o.direction, Math.round(o.trigger_price * 100) / 100])).toEqual([
       ['buy', 'below', 4.68], ['buy', 'below', 3.9], ['buy', 'below', 2.6],
     ]);
+    expect(signer.placeOrder).toHaveBeenCalledTimes(3);
+    expect(JSON.parse(orders[0].onchain!)).toHaveLength(1); // the order's coin is remembered
     await cmd(deps, 'tp', 'TEST 25% 25,100');
-    expect(orders.slice(3).map(o => [o.side, o.direction, o.amount])).toEqual([['sell', 'above', '2500'], ['sell', 'above', '2500']]);
+    expect(orders.slice(3).map(o => [o.side, o.direction, o.amount, o.kind])).toEqual([['sell', 'above', '2500', 'tp'], ['sell', 'above', '2500', 'tp']]);
   });
 
-  it('/limit sell below the price becomes a stop; /limit buy above the price is refused', async () => {
-    const { deps, orders } = makeDeps();
-    await cmd(deps, 'limit', 'sell TEST 50% -20%');
-    expect(orders[0]).toMatchObject({ direction: 'below', kind: 'stop', slippage_bps: 1000 });
+  it('the on-chain minimum matches the trigger, with spot-trade fee accounting', async () => {
+    const { deps, signer } = makeDeps();
+    await cmd(deps, 'limit', 'buy TEST 0.001 @4');
+    const req = signer.placeOrder.mock.calls[0][0];
+    // 100,000 sats -> after the 1% fee 99,009, minus the token coin (3,000) and fee reserve (2,000) = 94,009 / 4 sats per token
+    expect(req).toMatchObject({ side: 'buy', category: TEST, amount: '100000' });
+    expect(BigInt(req.minOut)).toBe(BigInt(Math.floor(94_009 / 4)));
+    expect(orderMinOutFor('sell', 10_000n, 6, 100n)).toBe((60_000n * 10_000n) / 10_100n - 2_000n);
+  });
+
+  it('stop-losses are gone: /stop and /limit sell below the price are refused; /limit buy above the price too', async () => {
+    const { deps, orders, signer } = makeDeps();
+    expect(await cmd(deps, 'stop', 'TEST 50% 20')).toContain('not available');
+    expect(await cmd(deps, 'limit', 'sell TEST 50% -20%')).toContain("isn't above");
     expect(await cmd(deps, 'limit', 'buy TEST 0.001 +10%')).toContain("isn't below");
+    expect(orders).toHaveLength(0);
+    expect(signer.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it('a refused placement records no order', async () => {
+    const { deps, orders, signer } = makeDeps();
+    signer.placeOrder.mockResolvedValueOnce({ ok: false, code: 'bad_price', message: 'x' } as never);
+    expect(await cmd(deps, 'limit', 'buy TEST 0.001 -10%')).toContain('giveaway');
+    expect(orders).toHaveLength(0);
   });
 
   it('/cancel and /orders', async () => {
     const { deps } = makeDeps();
-    await cmd(deps, 'stop', 'TEST 50% 20');
-    expect(await cmd(deps, 'orders')).toContain('#1 stop');
-    expect(await cmd(deps, 'cancel', '1')).toContain('Cancelled order #1');
+    await cmd(deps, 'limit', 'buy TEST 0.001 -10%');
+    expect(await cmd(deps, 'orders')).toContain('#1 limit');
+    expect(await cmd(deps, 'cancel', '1')).toContain('back to your wallet');
     expect(await cmd(deps, 'orders')).toContain('No open orders');
   });
 });
 
 describe('order execution', () => {
-  it('buy limit min-out never pays above trigger + slippage', () => {
-    const p = pool(5_200_000n, 1_000_000n);
-    const o = { side: 'buy', amount: '100000', trigger_price: 5.3, direction: 'below', slippage_bps: 200, category: TEST } as TelegramOrderRow;
-    const plan = orderMinOut(o, p, quote, []);
-    expect('req' in plan).toBe(true);
-    if ('req' in plan) expect(BigInt(plan.req.minOut)).toBeGreaterThanOrEqual(BigInt(Math.floor(100000 / (5.3 * 1.02))));
-    // A huge buy would average far above the trigger: skipped, not sent.
-    expect('skip' in orderMinOut({ ...o, amount: '5000000', trigger_price: 5.2 }, p, quote, [])).toBe(true);
-  });
-
   it('triggers by direction', () => {
     expect(triggered({ direction: 'below', trigger_price: 4 } as TelegramOrderRow, 3.9)).toBe(true);
     expect(triggered({ direction: 'below', trigger_price: 4 } as TelegramOrderRow, 4.1)).toBe(false);
@@ -183,7 +203,7 @@ describe('order execution', () => {
   });
 });
 
-describe('order watcher', () => {
+describe('order watcher (on-chain orders)', () => {
   let h: ReturnType<typeof makeDeps>;
   let notes: string[];
   let wd: WatcherDeps;
@@ -193,108 +213,101 @@ describe('order watcher', () => {
     wd = {
       ...h.deps,
       open: () => h.orders.filter(o => o.status === 'open'),
+      closing: () => h.orders.filter(o => ['cancelled', 'expired', 'failed'].includes(o.status) && o.onchain && o.onchain !== '[]'),
       update: (id, patch) => { const o = h.orders.find(x => x.id === id)!; Object.assign(o, Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined))); },
       vaultFor: () => vault,
       notify: async (_c, t) => { notes.push(t); },
-      confirmTicks: 1, // these tests check fills; the 2-tick anti stop-hunt rule has its own tests below
+      confirmTicks: 1,
     };
     resetArmed();
   });
 
-  it('anti stop-hunt: a one-check price spike does not fire a stop; a trigger that holds does', async () => {
+  it('a spike does not fire a fill; a trigger that holds two checks does', async () => {
     wd.confirmTicks = 2;
-    await cmd(h.deps, 'stop', 'TEST 50% 10');
+    await cmd(h.deps, 'limit', 'buy TEST 0.001 -10%');
     h.setPool(pool(4_000_000n, 1_200_000n)); // spike down
     await runOrderTick(wd);
     expect(h.orders[0]).toMatchObject({ status: 'open', note: 'triggered, confirming on the next check' });
-    h.setPool(pool(5_200_000n, 1_000_000n)); // back up: the spike is gone
+    h.setPool(pool(5_200_000n, 1_000_000n)); // back up
     await runOrderTick(wd);
-    expect(h.signer.trade).not.toHaveBeenCalled();
-    h.setPool(pool(4_000_000n, 1_200_000n)); // a real drop, held for two checks
+    expect(h.signer.fillOrder).not.toHaveBeenCalled();
+    h.setPool(pool(4_000_000n, 1_200_000n));
     await runOrderTick(wd);
-    await runOrderTick(wd);
-    expect(h.orders[0].status).toBe('filled');
-  });
-
-  it('a confirmed trigger that waits on price impact keeps a stable note and fills as soon as impact allows', async () => {
-    wd.confirmTicks = 2;
-    // A dip buy far too large for the pool: it triggers, then waits (impact), every tick.
-    h.deps.orders.create({ user_id: 1, chat_id: 1, side: 'buy', category: TEST, amount: '5000000', trigger_price: 4.7, direction: 'below', ref_price: 5.2, slippage_bps: 200, kind: 'dip', expires_at: new Date(Date.now() + 86_400_000).toISOString() });
-    h.setPool(pool(4_500_000n, 1_100_000n));
-    await runOrderTick(wd);
-    expect(h.orders[0].note).toBe('triggered, confirming on the next check');
-    for (let i = 0; i < 3; i++) {
-      await runOrderTick(wd);
-      expect(h.orders[0]).toMatchObject({ status: 'open', note: 'price impact too high at this size, waiting' }); // no flapping back to "confirming"
-    }
-    // Deep liquidity arrives at the same price: fills on the very next tick (no re-confirmation).
-    h.setPool(pool(450_000_000n, 110_000_000n));
     await runOrderTick(wd);
     expect(h.orders[0].status).toBe('filled');
-  });
-
-  it('a % sell order is sized on ALL coins of the token (what the signer actually sells)', async () => {
-    wd.vaultCoins = async () => [
-      { txid: '11'.repeat(32), vout: 0, satoshis: 3_000n, confirmations: 1, token: { category: TEST, amount: 10_000n } },
-      { txid: '22'.repeat(32), vout: 0, satoshis: 3_000n, confirmations: 1, token: { category: TEST, amount: 6_000n } },
-    ];
-    h.deps.orders.create({ user_id: 1, chat_id: 1, side: 'sell', category: TEST, amount: '5000', trigger_price: 5.5, direction: 'above', ref_price: 5.2, slippage_bps: 300, kind: 'tp', expires_at: new Date(Date.now() + 86_400_000).toISOString() });
-    h.setPool(pool(6_000_000n, 1_000_000n)); // price 6 > 5.5
-    await runOrderTick(wd);
-    // 50% of 16,000 = 8,000 tokens, all from the largest coin (one tx), and the floor is one the signer's plan meets.
-    expect(h.signer.trade).toHaveBeenCalledTimes(1);
-    const req = h.signer.trade.mock.calls[0][0];
-    const plan = planOrder([pool(6_000_000n, 1_000_000n)], 'sell', sellSizes([10_000n, 6_000n], BigInt(req.amount)).filter(x => x > 0n))!;
-    expect(plan.txs).toHaveLength(1);
-    expect(plan.expected).toBeGreaterThanOrEqual(BigInt(req.minOut));
+    expect(h.orders[0].onchain).toBe('[]');
   });
 
   it('fills a dip order once the price drops to it, and leaves the rest open', async () => {
     await cmd(h.deps, 'dip', 'TEST 0.001 10,50');
     expect((await runOrderTick(wd)).filled).toBe(0);
-    h.setPool(pool(4_500_000n, 1_100_000n)); // price ~4.09, below -10% (4.68), above -50%
-    const r = await runOrderTick(wd);
-    expect(r.filled).toBe(1);
+    h.setPool(pool(4_500_000n, 1_100_000n)); // ~4.09: below -10% (4.68), above -50%
+    expect((await runOrderTick(wd)).filled).toBe(1);
     expect(h.orders.map(o => o.status)).toEqual(['filled', 'open']);
-    expect(notes[0]).toContain('Order #1 filled');
+    expect(notes[0]).toContain('Order #1 filled on-chain');
+    expect(h.signer.trade).not.toHaveBeenCalled(); // on-chain fills, never spot trades
   });
 
-  it('keeps a triggered order open after a retryable refusal (price slipped), then fills', async () => {
-    h.signer.trade.mockResolvedValueOnce({ ok: false, code: 'slippage', message: 'price moved' } as never);
+  it('waits while the pools have not reached the order price, then fills', async () => {
+    h.signer.fillOrder.mockResolvedValueOnce({ ok: false, code: 'not_reached', message: 'x' } as never);
     await cmd(h.deps, 'limit', 'sell TEST 25% +10%');
     h.setPool(pool(6_000_000n, 900_000n));
     await runOrderTick(wd);
-    expect(h.orders[0]).toMatchObject({ status: 'open', note: 'triggered, price slipped, retrying' });
+    expect(h.orders[0]).toMatchObject({ status: 'open', note: 'triggered, waiting for the pools to reach the price' });
     await runOrderTick(wd);
     expect(h.orders[0].status).toBe('filled');
   });
 
-  it('fails and tells the user on a non-retryable refusal', async () => {
-    h.signer.trade.mockResolvedValueOnce({ ok: false, code: 'allowlist_mismatch', message: 'x' } as never);
-    await cmd(h.deps, 'stop', 'TEST 50% 10');
+  it('an order filled by someone else (coin gone) closes as filled', async () => {
+    h.signer.fillOrder.mockResolvedValueOnce({ ok: false, code: 'gone', message: 'x' } as never);
+    await cmd(h.deps, 'limit', 'buy TEST 0.001 -10%');
     h.setPool(pool(4_000_000n, 1_200_000n));
     await runOrderTick(wd);
-    expect(h.orders[0].status).toBe('failed');
-    expect(notes[0]).toContain('token list the signer no longer knows');
+    expect(h.orders[0]).toMatchObject({ status: 'filled', onchain: '[]' });
+  });
+
+  it('cancelled and expired orders send their coins back to the wallet', async () => {
+    await cmd(h.deps, 'limit', 'buy TEST 0.001 -10%');
+    await cmd(h.deps, 'limit', 'buy TEST 0.001 -20%');
+    await cmd(h.deps, 'cancel', '1');
+    h.orders[1].expires_at = new Date(Date.now() - 1000).toISOString();
+    await runOrderTick(wd); // expires #2, then returns both orders' coins
+    expect(h.orders.map(o => o.status)).toEqual(['cancelled', 'expired']);
+    expect(h.signer.cancelOrder).toHaveBeenCalledTimes(2);
+    expect(h.orders.map(o => o.onchain)).toEqual(['[]', '[]']);
+  });
+
+  it('a failed return keeps the coin for the next try', async () => {
+    h.signer.cancelOrder.mockResolvedValueOnce({ ok: false, code: 'signer_unreachable', message: 'x' });
+    await cmd(h.deps, 'limit', 'buy TEST 0.001 -10%');
+    await cmd(h.deps, 'cancel', '1');
+    await runOrderTick(wd);
+    expect(JSON.parse(h.orders[0].onchain!)).toHaveLength(1);
+    await runOrderTick(wd);
+    expect(h.orders[0].onchain).toBe('[]');
+  });
+
+  it('retires stop-losses and pre-on-chain trading orders, telling the user (nothing traded)', async () => {
+    const base = { user_id: 1, chat_id: 1, category: TEST, ref_price: 5.2, slippage_bps: 200, expires_at: new Date(Date.now() + 86_400_000).toISOString() };
+    h.deps.orders.create({ ...base, side: 'sell', amount: '5000', trigger_price: 4, direction: 'below', kind: 'stop' });
+    h.deps.orders.create({ ...base, side: 'buy', amount: '500000', trigger_price: 4.6, direction: 'below', kind: 'dip' });
+    await runOrderTick(wd);
+    expect(h.orders.map(o => [o.status, o.note])).toEqual([['cancelled', 'retired'], ['cancelled', 'retired']]);
+    expect(notes[0]).toContain('stop-loss orders are no longer offered');
+    expect(notes[1]).toContain('place it again');
+    expect(h.signer.trade).not.toHaveBeenCalled();
   });
 
   it('a price alert messages the user and never trades', async () => {
     h.deps.orders.create({ user_id: 1, chat_id: 1, side: 'buy', category: TEST, amount: '0', trigger_price: 6, direction: 'above', ref_price: 5.2, slippage_bps: 200, kind: 'alert', expires_at: new Date(Date.now() + 86_400_000).toISOString() });
     h.setPool(pool(6_000_000n, 900_000n));
     await runOrderTick(wd);
-    expect(h.signer.trade).not.toHaveBeenCalled();
+    expect(h.signer.fillOrder).not.toHaveBeenCalled();
     expect(h.orders[0].status).toBe('filled');
     expect(notes[0]).toContain('🔔 Alert #1 hit');
   });
 
-  it('expires old orders', async () => {
-    await cmd(h.deps, 'stop', 'TEST 50% 10');
-    h.orders[0].expires_at = new Date(Date.now() - 1000).toISOString();
-    await runOrderTick(wd);
-    expect(h.orders[0].status).toBe('expired');
-  });
-
-  it('one fill per user per tick', async () => {
+  it('one fill per wallet per tick', async () => {
     await cmd(h.deps, 'dip', 'TEST 0.001 5,10');
     h.setPool(pool(4_000_000n, 1_200_000n)); // both triggered
     expect((await runOrderTick(wd)).filled).toBe(1);

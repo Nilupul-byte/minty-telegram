@@ -19,13 +19,16 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { SignatureTemplate, type Utxo } from 'cashscript';
 import { binToHex, cashAddressToLockingBytecode, decodeTransaction, encodeCashAddress, hash160, hexToBin } from '@bitauth/libauth';
 import { allowlistRoot, DEFAULT_MAX_WITHDRAW_FEE } from '../vault/vendor/allowlist.js';
-import { poolLock, type Pool } from '../vault/vendor/pools.js';
+import { poolLabel, poolLock, type Pool } from '../vault/vendor/pools.js';
+import { bestRoute } from '../vault/vendor/router.js';
 import { buildGenesis, buildMerge, buildTrade, buildWithdrawAmount, walletContracts, paramsToJson, TOKEN_COIN_SATS, type WalletParams, type WithdrawWhat } from '../vault/vendor/wallet.js';
 import { parseWallet } from '../vault/wallet-record.js';
 import { afterFee, LEG_COST, Market, planOrder, platformFeeBps, poolKey, sellSizes, TRADE_FEE_RESERVE, type ChainCoin } from '../vault/market.js';
 import { fundContract, fundLock } from '../vault/wallet-record.js';
 import { DEFAULT_GUARDRAILS, guardrailsFromJson, validateGuardrails, type GuardrailsJson } from '../vault/presets.js';
 import { makeKeyRing } from './keys.js';
+import { buildCancelOrder, buildFillOrder, buildPlaceOrder, orderContract, orderFor, type Order } from '../vault/vendor/order.js';
+import { orderPriceSane, splitMinOut, validOrderCoin, type OrderCloseResult, type OrderCoin, type OrderPlaceRequest, type OrderPlaceResult, type OrderRefRequest } from './orders.js';
 import { Ledger } from './ledger.js';
 import { breakerLimitsFromEnv, CircuitBreaker } from './breaker.js';
 import { checkTradeRequest, DailyCounter, parseAllowlists, type SignerPolicy, type TradeRequest, type TradeResult } from './policy.js';
@@ -434,6 +437,181 @@ async function newVault(req: NewVaultRequest): Promise<{ ok: true; vault: Return
   return { ok: true, vault: paramsToJson(g.params), genesisTxid: txid };
 }
 
+// ---- On-chain limit orders (MintyOrder) ----
+// place: a budgeted wallet trade into an order coin (same policy, breaker and
+// budget as a spot trade of that size). fill: keyless, through the pools, only
+// at the order's price or better (the contract enforces it). cancel: trading
+// key, the coin back into the wallet. The keyless refund (to the owner's own
+// address) needs no signer: minty-vault's rescue tool does it.
+
+/** A trade-style refusal as an order refusal. */
+const refusal = (r: TradeResult): { ok: false; code: string; message: string } => (r.ok ? { ok: false, code: 'internal', message: 'unexpected' } : r);
+
+async function placeOrder(req: OrderPlaceRequest): Promise<OrderPlaceResult> {
+  const checked = checkTradeRequest({ vault: req.vault, side: req.side, category: req.category, amount: req.amount, amountKind: req.side === 'sell' ? 'bps' : undefined, minOut: req.minOut }, policy, daily);
+  if (!checked.ok) return refusal(checked);
+  const { vault } = checked;
+  const params = vault.params;
+  const fund = fundContract(vault, market.provider);
+  const lock = fundLock(vault, market.provider);
+  if (daily.count(fund.address) >= policy.maxTradesPerVaultPerDay) return { ok: false, code: 'daily_limit', message: 'daily trade limit for this wallet reached' };
+  const contracts = walletContracts(params, market.provider);
+  const stateLock = lockOf(contracts.state.tokenAddress);
+  const minOut = BigInt(req.minOut);
+  const pools = await market.pools(req.category);
+  if (pools.length === 0) return { ok: false, code: 'no_pool', message: 'no pool found for this token (Cauldron or Guanaco)' };
+  const tradingSigner = keys.signerFor(params)!;
+  const terms = (m: bigint) => ({ side: req.side, category: req.category, minOut: m });
+  const out: OrderCoin[] = [];
+  let platformFeeSum = 0n, minerFeeSum = 0n, last: { spent: bigint; count: bigint } | null = null;
+
+  if (req.side === 'buy') {
+    const amount = BigInt(req.amount);
+    // What a fill can route: the order coin minus the token coin's BCH and a fee reserve.
+    const usable = afterFee(amount, feeBps) - TOKEN_COIN_SATS - TRADE_FEE_RESERVE;
+    if (usable <= 0n) return { ok: false, code: 'too_small', message: 'order too small' };
+    const market0 = planOrder(pools, 'buy', [usable], 0n)?.expected ?? 0n;
+    if (!orderPriceSane(minOut, market0)) return { ok: false, code: 'bad_price', message: `order price is far below market (asks ${minOut}, market gives ${market0})` };
+    const stop = breaker.check(fund.address, amount, params.maxLossPerWindowSats);
+    if (stop) return { ok: false, ...stop };
+    const coin = await cashCoinFor(params, lock, amount + 3_000n);
+    if ('ok' in coin) return refusal(coin);
+    const st = (await market.coinsAt(stateLock)).find(c => c.token?.category === params.stateCategory && c.token.nft?.capability === 'mutable');
+    if (!st) return { ok: false, code: 'no_state', message: "the wallet's state NFT was not found" };
+    let p;
+    try {
+      p = buildPlaceOrder({ provider: market.provider, params, contracts, vaultUtxo: asUtxo(coin), stateUtxo: asUtxo(st), terms: terms(minOut), amount, tradingSigner, locktime: (await market.medianTimePast()) - 1, ...(platformFee ? { platformFee } : {}) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, code: /budget|trade count/.test(msg) ? 'budget' : 'rejected', message: msg };
+    }
+    let txid: string;
+    try { txid = await market.provider.sendRawTransaction(p.tx.build()); } catch (err) { return refusal(broadcastError(err)); }
+    market.noteBroadcast(txid, [coin, st], [
+      { vout: p.nextVaultOutput.vout, lock, satoshis: p.nextVaultOutput.satoshis },
+      { vout: p.nextStateOutput.vout, lock: stateLock, satoshis: p.nextStateOutput.satoshis, token: p.nextStateOutput.token },
+      { vout: p.orderOutput.vout, lock: lockOf(p.orderAddress), satoshis: p.orderOutput.satoshis },
+    ]);
+    daily.add(fund.address);
+    breaker.record(fund.address, amount);
+    ledger.append({ type: 'order', at: Date.now(), wallet: fund.address, action: 'place', side: 'buy', category: req.category, txid, orderTxid: txid, orderVout: p.orderOutput.vout, minOut: minOut.toString(), sats: p.loss.toString(), platformFee: p.platformFee.toString(), minerFee: p.minerFee.toString() });
+    out.push({ side: 'buy', category: req.category, minOut: minOut.toString(), minCoinSats: p.order.minCoinSats.toString(), maxFee: p.order.maxFee.toString(), refundDelay: p.order.refundDelay.toString(), txid, vout: p.orderOutput.vout, satoshis: p.orderOutput.satoshis.toString() });
+    platformFeeSum += p.platformFee; minerFeeSum += p.minerFee; last = p.stateAfter;
+  } else {
+    // Take-profit: bps of every coin of the token, largest first; one order coin per wallet coin.
+    const held = (await market.coinsAt(lock)).filter(c => c.token?.category === req.category && !c.token.nft).sort((a, b) => Number(b.token!.amount - a.token!.amount));
+    if (held.length === 0) return { ok: false, code: 'no_tokens', message: 'the wallet holds none of this token' };
+    const sizes = sellSizes(held.map(c => c.token!.amount), BigInt(req.amount), params.maxSellBps);
+    const plan = held.map((c, i) => ({ c, amt: sizes[i] })).filter(x => x.amt > 0n);
+    if (plan.length === 0) return { ok: false, code: 'too_small', message: 'order amount rounds to zero' };
+    const market0 = planOrder(pools, 'sell', plan.map(x => x.amt), feeBps)?.expected ?? 0n;
+    if (!orderPriceSane(minOut, market0)) return { ok: false, code: 'bad_price', message: `order price is far below market (asks ${minOut} sats, market gives ${market0})` };
+    const mins = splitMinOut(minOut, plan.map(x => x.amt));
+    for (const [i, { c, amt }] of plan.entries()) {
+      const sponsorCoin = (await market.coinsAt(operatorLock)).filter(x => !x.token && x.satoshis >= 6_000n).sort((a, b) => Number(a.satoshis - b.satoshis))[0];
+      if (!sponsorCoin) { if (out.length) break; return { ok: false, code: 'operator_needs_funding', message: `operator wallet ${operatorAddress} needs BCH to place take-profit orders` }; }
+      const st = (await market.coinsAt(stateLock)).find(x => x.token?.category === params.stateCategory && x.token.nft?.capability === 'mutable');
+      if (!st) return { ok: false, code: 'no_state', message: "the wallet's state NFT was not found" };
+      let p;
+      try {
+        p = buildPlaceOrder({ provider: market.provider, params, contracts, vaultUtxo: asUtxo(c), stateUtxo: asUtxo(st), terms: terms(mins[i]), amount: amt, tradingSigner, locktime: (await market.medianTimePast()) - 1, sponsor: { utxo: asUtxo(sponsorCoin), signer, address: operatorAddress } });
+      } catch (err) {
+        if (out.length) break;
+        const msg = err instanceof Error ? err.message : String(err);
+        return { ok: false, code: /budget|trade count/.test(msg) ? 'budget' : 'rejected', message: msg };
+      }
+      let txid: string;
+      try { txid = await market.provider.sendRawTransaction(p.tx.build()); } catch (err) { if (out.length) break; return refusal(broadcastError(err)); }
+      market.noteBroadcast(txid, [c, st, sponsorCoin], [
+        { vout: p.nextVaultOutput.vout, lock, satoshis: p.nextVaultOutput.satoshis, token: p.nextVaultOutput.token },
+        { vout: p.nextStateOutput.vout, lock: stateLock, satoshis: p.nextStateOutput.satoshis, token: p.nextStateOutput.token },
+        { vout: p.orderOutput.vout, lock: lockOf(p.orderAddress), satoshis: p.orderOutput.satoshis, token: p.orderOutput.token },
+        ...(p.sponsorChange ? [{ vout: p.sponsorChange.vout, lock: operatorLock, satoshis: p.sponsorChange.satoshis }] : []),
+      ]);
+      daily.add(fund.address);
+      ledger.append({ type: 'order', at: Date.now(), wallet: fund.address, action: 'place', side: 'sell', category: req.category, txid, orderTxid: txid, orderVout: p.orderOutput.vout, minOut: mins[i].toString(), tokens: amt.toString(), minerFee: p.minerFee.toString() });
+      out.push({ side: 'sell', category: req.category, minOut: mins[i].toString(), minCoinSats: p.order.minCoinSats.toString(), maxFee: p.order.maxFee.toString(), refundDelay: p.order.refundDelay.toString(), txid, vout: p.orderOutput.vout, satoshis: p.orderOutput.satoshis.toString(), tokens: amt.toString() });
+      minerFeeSum += p.minerFee; last = p.stateAfter;
+    }
+  }
+  console.log(`[signer] order placed: ${req.side} ${req.category.slice(0, 8)} x${out.length} (${out.map(o => o.txid.slice(0, 10)).join(', ')})`);
+  return { ok: true, orders: out, platformFee: platformFeeSum.toString(), minerFee: minerFeeSum.toString(), budgetSpent: (last?.spent ?? 0n).toString(), budgetTrades: (last?.count ?? 0n).toString() };
+}
+
+/** The order (parameters bound to this wallet) and its coin, re-read from the chain. */
+async function orderAndCoin(r: OrderRefRequest): Promise<{ order: Order; coin: ChainCoin; params: WalletParams; fundAddress: string } | { ok: false; code: string; message: string }> {
+  if (!validOrderCoin(r?.order)) return { ok: false, code: 'bad_request', message: 'bad order' };
+  let vault;
+  try { vault = parseWallet(r.vault); } catch { return { ok: false, code: 'bad_request', message: 'bad vault params' }; }
+  if (!keys.controls(vault.params)) return { ok: false, code: 'not_my_vault', message: 'vault is not controlled by this signer' };
+  const contracts = walletContracts(vault.params, market.provider);
+  const o = r.order;
+  const order = orderFor(vault.params, contracts, { side: o.side, category: o.category, minOut: BigInt(o.minOut), minCoinSats: BigInt(o.minCoinSats), maxFee: BigInt(o.maxFee), refundDelay: BigInt(o.refundDelay) });
+  const addr = orderContract(order, market.provider).tokenAddress;
+  const coin = (await market.coinsAt(lockOf(addr))).find(c => c.txid === o.txid && c.vout === o.vout);
+  if (!coin) return { ok: false, code: 'gone', message: 'the order coin is gone (filled, cancelled or refunded)' };
+  return { order, coin, params: vault.params, fundAddress: contracts.fund.address };
+}
+
+async function fillOrder(r: OrderRefRequest): Promise<TradeResult> {
+  const found = await orderAndCoin(r);
+  if ('ok' in found) return found;
+  const { order, coin, fundAddress } = found;
+  const pools = await market.pools(order.category);
+  // Route what the coin can give: a buy spends its BCH (minus the wallet's token coin and fees), a sell its tokens.
+  const size = order.side === 'buy' ? coin.satoshis - order.minCoinSats - TRADE_FEE_RESERVE : coin.token?.amount ?? 0n;
+  if (size <= 0n) return { ok: false, code: 'too_small', message: 'order coin too small to fill' };
+  const route = bestRoute(pools, order.side, size, { legCost: LEG_COST });
+  if (!route) return { ok: false, code: 'no_pool', message: 'no pool for this token' };
+  let f;
+  try {
+    f = buildFillOrder({ provider: market.provider, order, orderUtxo: asUtxo(coin), legs: route.legs.map(l => ({ pool: l.pool, amount: l.amount })), ...(platformFee && order.side === 'sell' ? { platformFee } : {}) });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, code: /price not reached/.test(msg) ? 'not_reached' : 'rejected', message: msg };
+  }
+  const hex = f.tx.build();
+  let txid: string;
+  try { txid = await market.provider.sendRawTransaction(hex); } catch (err) { return broadcastError(err); }
+  const decoded = decodeTransaction(hexToBin(hex));
+  if (typeof decoded !== 'string') {
+    market.noteBroadcast(txid, [coin, ...route.legs.map(l => l.pool.utxo)], [
+      ...route.legs.map((l, i) => ({ vout: i, lock: poolLock(l.pool), satoshis: decoded.outputs[i].valueSatoshis, token: { category: order.category, amount: decoded.outputs[i].token!.amount } })),
+      { vout: f.walletOutput.vout, lock: order.walletLockingBytecode, satoshis: f.walletOutput.satoshis, token: f.walletOutput.token },
+    ]);
+  }
+  // PnL: the wallet's BCH change over the order's life = what came back now minus what left at placement.
+  const placed = ledger.read(0).find(e => e.type === 'order' && e.action === 'place' && e.orderTxid === coin.txid && e.orderVout === coin.vout) as Extract<ReturnType<Ledger['read']>[number], { type: 'order' }> | undefined;
+  const leftAtPlace = order.side === 'buy' ? BigInt(placed?.sats ?? coin.satoshis.toString()) : 0n;
+  const vaultSatsDelta = f.walletOutput.satoshis - leftAtPlace;
+  const venues = [...new Set(route.legs.map(l => poolLabel(l.pool)))];
+  ledger.append({
+    type: 'trade', at: Date.now(), wallet: fundAddress, side: order.side, category: order.category,
+    tokens: f.tokens.toString(), sats: f.sats.toString(), platformFee: (f.platformFee + BigInt(placed?.platformFee ?? '0')).toString(), protocolFee: f.protocolFee.toString(),
+    minerFee: (f.minerFee + BigInt(placed?.minerFee ?? '0')).toString(), vaultSatsDelta: vaultSatsDelta.toString(), txids: [txid], venues,
+  });
+  ledger.append({ type: 'order', at: Date.now(), wallet: fundAddress, action: 'fill', side: order.side, category: order.category, txid, orderTxid: coin.txid, orderVout: coin.vout, minOut: order.minOut.toString(), tokens: f.tokens.toString(), sats: f.sats.toString(), minerFee: f.minerFee.toString(), platformFee: f.platformFee.toString() });
+  console.log(`[signer] order filled: ${order.side} ${order.category.slice(0, 8)} -> ${f.out} (${txid})`);
+  return { ok: true, txid, side: order.side, category: order.category, tokens: f.tokens.toString(), sats: f.sats.toString(), minerFee: f.minerFee.toString(), vaultSatsDelta: vaultSatsDelta.toString(), priceBefore: 0, priceAfter: 0, platformFee: f.platformFee.toString(), protocolFee: f.protocolFee.toString(), venues, txids: [txid] };
+}
+
+async function cancelOrder(r: OrderRefRequest): Promise<OrderCloseResult> {
+  const found = await orderAndCoin(r);
+  if ('ok' in found) return found;
+  const { order, coin, params, fundAddress } = found;
+  let tb;
+  try { tb = buildCancelOrder({ provider: market.provider, order, orderUtxo: asUtxo(coin), tradingSigner: keys.signerFor(params)! }); } catch (err) {
+    return { ok: false, code: 'rejected', message: err instanceof Error ? err.message : String(err) };
+  }
+  const hex = tb.build();
+  let txid: string;
+  try { txid = await market.provider.sendRawTransaction(hex); } catch (err) { const e = broadcastError(err); return e.ok ? { ok: false, code: 'internal', message: 'unexpected' } : e; }
+  const decoded = decodeTransaction(hexToBin(hex));
+  if (typeof decoded !== 'string') market.noteBroadcast(txid, [coin], [{ vout: 0, lock: order.walletLockingBytecode, satoshis: decoded.outputs[0].valueSatoshis, ...(coin.token ? { token: coin.token } : {}) }]);
+  ledger.append({ type: 'order', at: Date.now(), wallet: fundAddress, action: 'cancel', side: order.side, category: order.category, txid, orderTxid: coin.txid, orderVout: coin.vout, minOut: order.minOut.toString() });
+  return { ok: true, txid };
+}
+
 const server = createServer(async (req, res) => {
   if (req.method === 'GET' && req.url === '/health') return send(res, 200, { ok: true, tradingKey: policy.tradingPubkeyHex, operatorAddress, paused: breaker.status.paused });
   // Admin: breaker status / resume. Separate secret from the bot's, so a compromised bot can't unpause.
@@ -451,7 +629,7 @@ const server = createServer(async (req, res) => {
     const since = Number(new URL(req.url, 'http://x').searchParams.get('since') ?? 0) || 0;
     return send(res, 200, { ok: true, events: ledger.read(since) });
   }
-  if (req.method !== 'POST' || !['/trade', '/new-vault', '/withdraw'].includes(req.url ?? '')) return send(res, 404, { ok: false, code: 'not_found' });
+  if (req.method !== 'POST' || !['/trade', '/new-vault', '/withdraw', '/order/place', '/order/fill', '/order/cancel'].includes(req.url ?? '')) return send(res, 404, { ok: false, code: 'not_found' });
   if (!secretOk(req.headers['x-signer-secret'])) return send(res, 401, { ok: false, code: 'unauthorized' });
   let body: unknown;
   try {
@@ -462,6 +640,9 @@ const server = createServer(async (req, res) => {
   try {
     const result = req.url === '/trade'
       ? await serialized(() => executeTrade(body as TradeRequest))
+      : req.url === '/order/place' ? await serialized(() => placeOrder(body as OrderPlaceRequest))
+      : req.url === '/order/fill' ? await serialized(() => fillOrder(body as OrderRefRequest))
+      : req.url === '/order/cancel' ? await serialized(() => cancelOrder(body as OrderRefRequest))
       : req.url === '/withdraw'
         ? await serialized(() => withdrawSome(body as WithdrawRequest))
         : await serialized(() => newVault(body as NewVaultRequest));

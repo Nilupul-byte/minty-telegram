@@ -43,7 +43,12 @@ function world() {
   const created: Guardrails[] = [];
   const trades: TradeRequest[] = [];
   const balances = new Map<string, { sats: bigint; tokens: Array<{ category: string; amount: bigint; nft: boolean }> }>();
+  let coinN = 0;
   const signer = {
+    placeOrder: vi.fn(async (req: { side: 'buy' | 'sell'; category: string; amount: string; minOut: string }) => ({
+      ok: true as const, platformFee: '0', minerFee: '500', budgetSpent: '0', budgetTrades: '1',
+      orders: [{ side: req.side, category: req.category, minOut: req.minOut, minCoinSats: '3000', maxFee: '1000', refundDelay: '144', txid: (++coinN).toString(16).padStart(64, '0'), vout: 2, satoshis: '2000' }],
+    })),
     trade: vi.fn(async (req: TradeRequest) => {
       trades.push(req);
       return { ok: true as const, txid: 'ab'.repeat(32), side: req.side, category: req.category, tokens: '1000', sats: '100000', minerFee: '1400', vaultSatsDelta: '-1', priceBefore: 5, priceAfter: 5.1, budgetSpent: '101400', budgetTrades: '1' };
@@ -374,8 +379,13 @@ describe('token dashboard', () => {
     await tap(w.d, 'l:k:tp');
     await tap(w.d, 'l:g:1');
     await tap(w.d, 'l:s:5000');
+    w.balances.set(JSON.parse(w.wallets[0].params_json).stateCategory, { sats: 1_000_000n, tokens: [{ category: TEST, amount: 10_000n, nft: false }] });
     await tap(w.d, 'l:c');
     expect(w.orders[0]).toMatchObject({ side: 'sell', direction: 'above', kind: 'tp', amount: '5000', wallet_id: 1 });
+    expect(w.signer.placeOrder).toHaveBeenCalledTimes(1); // placed on-chain before it was recorded
+    expect(JSON.parse(w.orders[0].onchain!)).toHaveLength(1);
+    await cmd(w.d, 'start');
+    expect(w.sent.at(-1)!.html).toContain('🔒 In 1 open order'); // the home panel shows what is locked
     expect(w.orders[0].trigger_price).toBeCloseTo(7.5);
     await tap(w.d, 'o:c:1');
     expect(w.orders[0].status).toBe('cancelled');

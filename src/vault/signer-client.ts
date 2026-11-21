@@ -3,6 +3,7 @@ import type { TradeRequest, TradeResult } from '../signer/policy.js';
 import type { WalletJson } from './vendor/wallet.js';
 import type { GuardrailsJson } from './presets.js';
 import type { LedgerEvent } from '../signer/ledger.js';
+import type { OrderCloseResult, OrderCoin, OrderPlaceRequest, OrderPlaceResult } from '../signer/orders.js';
 
 export type NewVaultResult = { ok: true; vault: WalletJson; genesisTxid: string } | { ok: false; code: string; message: string };
 
@@ -14,6 +15,10 @@ export interface SignerClient {
   ledger?(since?: number): Promise<LedgerEvent[] | null>;
   /** Withdraws an exact amount (BCH sats, or tokens of one category); the rest stays in the wallet. */
   withdraw?(vault: WalletJson, what: { sats: bigint } | { category: string; tokens: bigint }): Promise<WithdrawSomeResult>;
+  /** On-chain limit orders: place (funds leave the wallet into order coins), fill (at the order price or better), cancel (back into the wallet). */
+  placeOrder?(req: OrderPlaceRequest): Promise<OrderPlaceResult>;
+  fillOrder?(vault: WalletJson, order: OrderCoin): Promise<TradeResult>;
+  cancelOrder?(vault: WalletJson, order: OrderCoin): Promise<OrderCloseResult>;
 }
 
 export type WithdrawSomeResult = { ok: true; txid: string; sentSats: string; sentTokens: string; fee: string } | { ok: false; code: string; message: string };
@@ -45,6 +50,9 @@ export function signerFromEnv(env: NodeJS.ProcessEnv = process.env): SignerClien
         return ((await r.json()) as { events: LedgerEvent[] }).events;
       } catch { return null; }
     },
+    placeOrder: req => post<OrderPlaceResult>('/order/place', req, { ok: false, code: 'signer_unreachable', message: 'the trading signer is offline' }),
+    fillOrder: (vault, order) => post<TradeResult>('/order/fill', { vault, order }, { ok: false, code: 'signer_unreachable', message: 'the trading signer is offline' }),
+    cancelOrder: (vault, order) => post<OrderCloseResult>('/order/cancel', { vault, order }, { ok: false, code: 'signer_unreachable', message: 'the trading signer is offline' }),
     withdraw: (vault, what) => post<WithdrawSomeResult>('/withdraw', {
       vault, ...('sats' in what ? { sats: what.sats.toString() } : { category: what.category, tokens: what.tokens.toString() }),
     }, { ok: false, code: 'signer_unreachable', message: 'the trading signer is offline' }),

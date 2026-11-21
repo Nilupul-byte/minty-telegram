@@ -277,6 +277,11 @@ if (!(db.prepare("PRAGMA table_info(telegram_orders)").all() as Array<{ name: st
   `);
 }
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_telegram_orders_user_num ON telegram_orders (user_id, num)');
+// 2026-11-21: on-chain limit orders. JSON list of the order's coins (signer OrderCoin[]) still
+// on-chain; emptied as they fill or return to the wallet. NULL = off-chain (price alerts).
+if (!(db.prepare("PRAGMA table_info(telegram_orders)").all() as Array<{ name: string }>).some(c => c.name === 'onchain')) {
+  db.exec('ALTER TABLE telegram_orders ADD COLUMN onchain TEXT');
+}
 
 export interface TelegramOrderRow {
   id: number; user_id: number; chat_id: number; side: 'buy' | 'sell'; category: string; amount: string;
@@ -286,6 +291,8 @@ export interface TelegramOrderRow {
   wallet_id?: number | null;
   /** The user's own order number (#1, #2, ...), shown everywhere instead of `id`. */
   num: number;
+  /** On-chain order coins still open (JSON OrderCoin[]); null for alerts. */
+  onchain?: string | null;
 }
 
 /** Stores a new order and returns its per-user number (what the user sees as #n). */
@@ -294,9 +301,9 @@ export function createTelegramOrder(o: Omit<TelegramOrderRow, 'id' | 'num' | 'st
   return db.transaction(() => {
     const num = (db.prepare('SELECT COALESCE(MAX(num), 0) + 1 AS n FROM telegram_orders WHERE user_id = ?').get(o.user_id) as { n: number }).n;
     db.prepare(`
-      INSERT INTO telegram_orders (user_id, chat_id, side, category, amount, trigger_price, direction, ref_price, slippage_bps, kind, created_at, updated_at, expires_at, wallet_id, num)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(o.user_id, o.chat_id, o.side, o.category, o.amount, o.trigger_price, o.direction, o.ref_price, o.slippage_bps, o.kind, now, now, o.expires_at, o.wallet_id ?? null, num);
+      INSERT INTO telegram_orders (user_id, chat_id, side, category, amount, trigger_price, direction, ref_price, slippage_bps, kind, created_at, updated_at, expires_at, wallet_id, num, onchain)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(o.user_id, o.chat_id, o.side, o.category, o.amount, o.trigger_price, o.direction, o.ref_price, o.slippage_bps, o.kind, now, now, o.expires_at, o.wallet_id ?? null, num, o.onchain ?? null);
     return num;
   })();
 }
@@ -310,10 +317,15 @@ export function openTelegramOrders(): TelegramOrderRow[] {
   return db.prepare("SELECT * FROM telegram_orders WHERE status = 'open' ORDER BY id").all() as TelegramOrderRow[];
 }
 
-export function updateTelegramOrder(id: number, patch: { status?: TelegramOrderRow['status']; note?: string | null; txid?: string | null }): void {
+export function updateTelegramOrder(id: number, patch: { status?: TelegramOrderRow['status']; note?: string | null; txid?: string | null; onchain?: string | null }): void {
   db.prepare(`
-    UPDATE telegram_orders SET status = COALESCE(?, status), note = ?, txid = COALESCE(?, txid), updated_at = ? WHERE id = ?
-  `).run(patch.status ?? null, patch.note ?? null, patch.txid ?? null, new Date().toISOString(), id);
+    UPDATE telegram_orders SET status = COALESCE(?, status), note = ?, txid = COALESCE(?, txid), onchain = CASE WHEN ? THEN ? ELSE onchain END, updated_at = ? WHERE id = ?
+  `).run(patch.status ?? null, patch.note ?? null, patch.txid ?? null, patch.onchain !== undefined ? 1 : 0, patch.onchain ?? null, new Date().toISOString(), id);
+}
+
+/** Closed orders (cancelled / expired / failed) whose on-chain coins still have to go back to the wallet. */
+export function closingTelegramOrders(): TelegramOrderRow[] {
+  return db.prepare("SELECT * FROM telegram_orders WHERE status IN ('cancelled', 'expired', 'failed') AND onchain IS NOT NULL AND onchain != '[]' ORDER BY id").all() as TelegramOrderRow[];
 }
 
 /** Cancels one open order by its per-user number (null = all open orders). Returns how many. */

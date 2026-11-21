@@ -102,10 +102,9 @@ Trading from chat (a personal non-custodial vault) is in development and not liv
 /buy ${t} 0.001   (I reply with a quote, then you send /confirm)
 /sell ${t} 25%    (same: quote, then /confirm)
 /limit buy ${t} 0.001 -10%
-/limit sell ${t} 25% +30%
+/limit sell ${t} 25% +30%   (on-chain take-profit)
 /dip ${t} 0.001 10,25,50   (buy ladder)
 /tp ${t} 25% 25,50,100     (take-profit ladder)
-/stop ${t} 50% 20          (stop loss)
 /orders, /cancel <id|all>`;
   },
 };

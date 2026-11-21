@@ -19,7 +19,7 @@ import type { TelegramWalletRow, TelegramUserSettings, TelegramOrderRow } from '
 import type { Wallet, WalletJson } from '../vault/wallet-record.js';
 import type { VaultBalance, AddressCheck } from '../vault/service.js';
 import type { TradeDeps } from './trade-commands.js';
-import { DEFAULT_SLIPPAGE_BPS, STOP_SLIPPAGE_BPS, ORDER_TTL_DAYS, MAX_OPEN_ORDERS, explainFailure, orderLine, tokenCoins } from './trade-commands.js';
+import { DEFAULT_SLIPPAGE_BPS, ORDER_TTL_DAYS, MAX_OPEN_ORDERS, explainFailure, orderLine, placeOnchainOrder, tokenCoins } from './trade-commands.js';
 import { sellQuote } from '../vault/market.js';
 import { CURRENCIES, isCurrency, makeMoney, type CurrencyCode, type Money } from './fiat.js';
 import type { TradeRequest } from '../signer/policy.js';
@@ -77,7 +77,8 @@ export interface UiDeps {
 
 // ---------- session ----------
 
-type LimitKind = 'dip' | 'tp' | 'stop' | 'alert';
+/** dip = on-chain limit buy, tp = on-chain take-profit, alert = message only. (Stop-losses retired 2026-11-21.) */
+type LimitKind = 'dip' | 'tp' | 'alert';
 export interface WalletPnlView {
   trades: number; volumeSats: bigint; realizedSats: bigint; unrealizedSats: bigint; openValueSats: bigint;
   tokens: Array<{ category: string; heldTokens: bigint; costSats: bigint; valueSats: bigint | null; realizedSats: bigint }>;
@@ -128,7 +129,7 @@ const BUY_PRESETS = [100_000n, 500_000n, 1_000_000n, 5_000_000n];
 const QUICK_BUYS = BUY_PRESETS.slice(0, 3);
 const AUTO_REFRESH_TICKS = 18; // x 10 s = 3 minutes
 const HIGH_IMPACT_PCT = 15;
-const TRIGGERS: Record<LimitKind, number[]> = { dip: [-10, -25, -50], tp: [25, 50, 100], stop: [-10, -20, -30], alert: [-10, 10, 25] };
+const TRIGGERS: Record<LimitKind, number[]> = { dip: [-10, -25, -50], tp: [25, 50, 100], alert: [-10, 10, 25] };
 const SLIPPAGES = [100, 200, 500, 1000];
 /** Coin label, address prefix, explorer: follow this process's network (src/network.ts). */
 const U = () => net().unit;
@@ -221,6 +222,21 @@ async function moneyFor(d: UiDeps, userId: number): Promise<Money> {
   return makeMoney(code, rate, { testnet: d.network !== 'mainnet' });
 }
 
+/** What a wallet has locked in open on-chain orders (not part of its balance until they fill or are cancelled). */
+function lockedInOrders(d: UiDeps, userId: number, walletId: number): { orders: number; sats: bigint; tokenOrders: number } {
+  let orders = 0, sats = 0n, tokenOrders = 0;
+  for (const o of d.trade.orders.list(userId, 'open')) {
+    if (o.wallet_id !== walletId || !o.onchain || o.onchain === '[]') continue;
+    orders++;
+    try {
+      for (const c of JSON.parse(o.onchain) as Array<{ side: string; satoshis: string }>) {
+        if (c.side === 'buy') sats += BigInt(c.satoshis); else tokenOrders++;
+      }
+    } catch { /* ignore a malformed row */ }
+  }
+  return { orders, sats, tokenOrders };
+}
+
 async function homeScreen(d: UiDeps, userId: number): Promise<Screen> {
   const wallets = d.wallets.list(userId);
   const active = d.wallets.active(userId);
@@ -235,7 +251,9 @@ async function homeScreen(d: UiDeps, userId: number): Promise<Screen> {
     const v = walletVault(d, w);
     const b = await d.vault.balance(v).catch(() => null);
     const bal = b ? `<b>${bchShort(b.sats)}</b> ${U()}${m.approx(b.sats)}${b.tokens.length ? ` · ${b.tokens.length} token${b.tokens.length > 1 ? 's' : ''}` : ''}` : '<i>unavailable</i>';
-    return `💼 <b>${esc(w.label)}</b>${w.id === active?.id ? ' 🟢' : ''} ${bal}\n<code>${esc(d.vault.address(v))}</code>`;
+    const locked = lockedInOrders(d, userId, w.id);
+    const lockLine = locked.orders ? `\n🔒 In ${locked.orders} open order${locked.orders > 1 ? 's' : ''}: ${locked.sats ? `${bchShort(locked.sats)} ${U()}` : ''}${locked.sats && locked.tokenOrders ? ' + ' : ''}${locked.tokenOrders ? `tokens (${locked.tokenOrders} take-profit${locked.tokenOrders > 1 ? 's' : ''})` : ''}` : '';
+    return `💼 <b>${esc(w.label)}</b>${w.id === active?.id ? ' 🟢' : ''} ${bal}${lockLine}\n<code>${esc(d.vault.address(v))}</code>`;
   }));
   return {
     html: `🍃 <b>Minty</b> · ${esc(netTag())}\n\n${lines.join('\n\n')}\n\n🚀 Paste a token id${net().testCoins ? ' (or a name like <b>TEST</b>)' : ''} to open its trade dashboard.\n💬 Or just ask me anything about Bitcoin Cash.${m.note()}`,
@@ -416,18 +434,18 @@ async function limitScreen(d: UiDeps, userId: number): Promise<Screen> {
   const trig = p.price * (1 + L.triggerPct / 100);
   const px = (raw: number) => m.px(perWholeToken(raw, dec));
   const sign = `${L.triggerPct > 0 ? '+' : ''}${L.triggerPct}%`;
-  const title = L.kind === 'dip' ? '🟢 Buy the dip' : L.kind === 'tp' ? '💰 Take profit' : L.kind === 'stop' ? '🛑 Stop loss' : '🔔 Price alert';
+  const title = L.kind === 'dip' ? '🟢 Buy the dip' : L.kind === 'tp' ? '💰 Take profit' : '🔔 Price alert';
   const what = L.kind === 'alert'
     ? `message you when ${esc(name)} ${L.triggerPct > 0 ? 'rises' : 'falls'} to <b>${px(trig)}</b> (${sign}). No trade.`
     : `${L.kind === 'dip' ? `buy <b>${bchShort(L.amountSats)} ${U()}</b> of ${esc(name)}` : `sell <b>${Number(L.sellBps) / 100}%</b> of your ${esc(name)}`} when the price ${L.kind === 'tp' ? 'rises' : 'falls'} to <b>${px(trig)}</b> (${sign}).`;
-  const html = `<b>${title}</b> · ${esc(name)}\n💵 Price now <b>${px(p.price)}</b>\n\n${what[0].toUpperCase()}${what.slice(1)}\n\n⏱ Checked every 20 s · expires in ${ORDER_TTL_DAYS} days${L.kind === 'stop' ? '\n🛑 Stops accept up to 10% slippage so they still fill in a fast drop' : ''}${m.note()}`;
-  const kinds: Array<[LimitKind, string]> = [['dip', '🟢 Dip'], ['tp', '💰 TP'], ['stop', '🛑 Stop'], ['alert', '🔔 Alert']];
+  const html = `<b>${title}</b> · ${esc(name)}\n💵 Price now <b>${px(p.price)}</b>\n\n${what[0].toUpperCase()}${what.slice(1)}\n\n${L.kind === 'alert' ? `⏱ Checked every 20 s · expires in ${ORDER_TTL_DAYS} days` : `🔒 On-chain: the ${L.kind === 'dip' ? 'BCH' : 'tokens'} move into the order now and stay locked until it fills or you cancel it (then back to your wallet). The contract only lets it fill at your price or better.\n⏱ Expires in ${ORDER_TTL_DAYS} days`}${m.note()}`;
+  const kinds: Array<[LimitKind, string]> = [['dip', '🟢 Dip'], ['tp', '💰 TP'], ['alert', '🔔 Alert']];
   const kb: InlineKeyboard = [
     kinds.map(([k, label]) => btn(tick(L.kind === k, label), `l:k:${k}`, L.kind === k ? 'primary' : undefined)),
     [...TRIGGERS[L.kind].map((t, i) => btn(tick(L.triggerPct === t, `${t > 0 ? '+' : ''}${t}%`), `l:g:${i}`)), btn(TRIGGERS[L.kind].includes(L.triggerPct) ? '✏️ %' : `✅ ${sign} ✏️`, 'l:gx')],
   ];
   if (L.kind === 'dip') kb.push([...QUICK_BUYS.map((sats, i) => btn(tick(L.amountSats === sats, bchShort(sats)), `l:a:${i}`)), btn(QUICK_BUYS.includes(L.amountSats) ? '✏️ X' : `✅ ${bchShort(L.amountSats)} ✏️`, 'l:ax')]);
-  if (L.kind === 'tp' || L.kind === 'stop') kb.push([2500n, 5000n, 10000n].map(bps => btn(tick(L.sellBps === bps, `${Number(bps) / 100}%`), `l:s:${bps}`)));
+  if (L.kind === 'tp') kb.push([2500n, 5000n, 10000n].map(bps => btn(tick(L.sellBps === bps, `${Number(bps) / 100}%`), `l:s:${bps}`)));
   kb.push([btn(L.kind === 'alert' ? '🔔 Set alert' : '✅ Create order', 'l:c', 'success')]);
   kb.push([btn('⬅️', 't:r', 'primary'), btn('⏰ My orders', 'o'), btn('🗑', 'del', 'danger')]);
   return { html, keyboard: kb };
@@ -708,21 +726,28 @@ async function createOrder(d: UiDeps, userId: number, chatId: number): Promise<s
   const v = walletVault(d, w);
   const L = s.limit;
   if (L.kind === 'dip' && L.amountSats + 3_000n > v.params.maxTradeLossSats) return `Over ${w.label}'s max per trade.`;
-  if ((L.kind === 'tp' || L.kind === 'stop') && L.sellBps > v.params.maxSellBps) return `${w.label} sells at most ${Number(v.params.maxSellBps) / 100}% per trade.`;
+  if (L.kind === 'tp' && L.sellBps > v.params.maxSellBps) return `${w.label} sells at most ${Number(v.params.maxSellBps) / 100}% per trade.`;
   const trigger = p.price * (1 + L.triggerPct / 100);
+  // Limit buys and take-profits go on-chain first (funds into an order coin); only then is the order recorded.
+  let onchain: string | null = null;
+  if (L.kind !== 'alert') {
+    const r = await placeOnchainOrder(d.trade, v, L.kind === 'dip' ? 'buy' : 'sell', s.token.category, L.kind === 'dip' ? L.amountSats : L.sellBps, trigger);
+    if (!r.ok) return `❌ Not placed: ${esc(r.message)}`;
+    onchain = JSON.stringify(r.coins);
+  }
   // Alerts are orders that never trade: side/amount unused, the watcher only messages.
   const id = d.trade.orders.create({
     user_id: userId, chat_id: chatId, wallet_id: w.id,
     side: L.kind === 'dip' || L.kind === 'alert' ? 'buy' : 'sell', category: s.token.category,
     amount: (L.kind === 'dip' ? L.amountSats : L.kind === 'alert' ? 0n : L.sellBps).toString(),
     trigger_price: trigger, direction: L.kind === 'tp' || (L.kind === 'alert' && L.triggerPct > 0) ? 'above' : 'below', ref_price: p.price,
-    slippage_bps: L.kind === 'stop' ? STOP_SLIPPAGE_BPS : DEFAULT_SLIPPAGE_BPS, kind: L.kind,
+    slippage_bps: L.kind === 'alert' ? DEFAULT_SLIPPAGE_BPS : 0, kind: L.kind, onchain,
     expires_at: new Date((d.now?.() ?? Date.now()) + ORDER_TTL_DAYS * 86_400_000).toISOString(),
   });
   const [m, dec] = await Promise.all([moneyFor(d, userId), decOf(d, s.token.category)]);
   return L.kind === 'alert'
     ? `✅ Alert #${id} set at ${esc(m.px(perWholeToken(trigger, dec)))} (${L.triggerPct > 0 ? '+' : ''}${L.triggerPct}%).`
-    : `✅ Order #${id} set: ${L.kind === 'dip' ? 'buy' : 'sell'} at ${esc(m.px(perWholeToken(trigger, dec)))} (${L.triggerPct > 0 ? '+' : ''}${L.triggerPct}%).`;
+    : `✅ Order #${id} placed on-chain: ${L.kind === 'dip' ? 'buy' : 'sell'} at ${esc(m.px(perWholeToken(trigger, dec)))} (${L.triggerPct > 0 ? '+' : ''}${L.triggerPct}%). Its ${L.kind === 'dip' ? 'BCH is' : 'tokens are'} locked in the order until it fills or you cancel it.`;
 }
 
 /**
@@ -951,7 +976,7 @@ export async function handleUiCallback(d: UiDeps, q: TgCallbackQuery): Promise<v
     case 'l': {
       if (!s.token) { await show(homeScreen(d, userId)); break; }
       s.limit ??= { kind: 'dip', triggerPct: -10, amountSats: QUICK_BUYS[1], sellBps: 5000n };
-      if (b === 'k' && (c === 'dip' || c === 'tp' || c === 'stop' || c === 'alert')) { s.limit.kind = c; s.limit.triggerPct = TRIGGERS[c][0]; }
+      if (b === 'k' && (c === 'dip' || c === 'tp' || c === 'alert')) { s.limit.kind = c; s.limit.triggerPct = TRIGGERS[c][0]; }
       if (b === 'g') s.limit.triggerPct = TRIGGERS[s.limit.kind][Number(c)] ?? s.limit.triggerPct;
       if (b === 'a') s.limit.amountSats = BUY_PRESETS[Number(c)] ?? s.limit.amountSats;
       if (b === 's' && ['2500', '5000', '10000'].includes(c ?? '')) s.limit.sellBps = BigInt(c);

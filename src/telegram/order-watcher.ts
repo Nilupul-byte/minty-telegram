@@ -8,9 +8,8 @@
 //    open with a note; anything else fails the order and tells the user.
 import type { TelegramOrderRow } from '../db/index.js';
 import type { TradeResult } from '../signer/policy.js';
-import {
-  explainFailure, orderLine, orderMinOut, tokenCoins, tradeDoneText, triggered, type TradeDeps, type UserVault,
-} from './trade-commands.js';
+import { orderLine, tradeDoneText, triggered, type TradeDeps, type UserVault } from './trade-commands.js';
+import type { OrderCoin } from '../signer/orders.js';
 
 // 'budget': the on-chain window resets, so the order waits instead of failing.
 // Consecutive ticks each order has been triggered (in memory; a restart just re-confirms).
@@ -26,7 +25,9 @@ const tokenName = (d: Pick<WatcherDeps, 'tokens'>, c: string) => d.tokens.list.f
 
 export interface WatcherDeps extends Pick<TradeDeps, 'tokens' | 'price' | 'quote' | 'vaultCoins' | 'signer' | 'tokenMeta'> {
   open(): TelegramOrderRow[];
-  update(id: number, patch: { status?: TelegramOrderRow['status']; note?: string | null; txid?: string | null }): void;
+  /** Closed orders whose on-chain coins still have to go back to the wallet. */
+  closing?(): TelegramOrderRow[];
+  update(id: number, patch: { status?: TelegramOrderRow['status']; note?: string | null; txid?: string | null; onchain?: string | null }): void;
   /** The order's wallet (orders made before multi-wallet have none: use the active one). */
   vaultFor(userId: number, walletId?: number | null): UserVault | null;
   notify(chatId: number, text: string): Promise<void>;
@@ -34,6 +35,8 @@ export interface WatcherDeps extends Pick<TradeDeps, 'tokens' | 'price' | 'quote
   /** Consecutive triggered ticks before a trading order fires (default 2; 1 = immediately). */
   confirmTicks?: number;
 }
+
+const coinsOf = (o: TelegramOrderRow): OrderCoin[] => { try { return o.onchain ? JSON.parse(o.onchain) as OrderCoin[] : []; } catch { return []; } };
 
 export async function runOrderTick(d: WatcherDeps): Promise<{ checked: number; filled: number }> {
   const now = d.now?.() ?? Date.now();
@@ -45,8 +48,17 @@ export async function runOrderTick(d: WatcherDeps): Promise<{ checked: number; f
 
   for (const o of orders) {
     if (Date.parse(o.expires_at) <= now) {
+      // Its coins (if any) go back to the wallet in the closing pass below.
       d.update(o.id, { status: 'expired', note: null });
-      await d.notify(o.chat_id, `Order expired: ${orderLine(d.tokens, o, undefined, await decOfOrder(d, o.category))}`).catch(() => undefined);
+      await d.notify(o.chat_id, `Order expired: ${orderLine(d.tokens, o, undefined, await decOfOrder(d, o.category))}${coinsOf(o).length ? '. Its funds go back to your wallet.' : ''}`).catch(() => undefined);
+      continue;
+    }
+    // Retired: stop-losses, and trading orders made before orders went on-chain.
+    if (o.kind === 'stop' || (o.kind !== 'alert' && o.onchain == null)) {
+      d.update(o.id, { status: 'cancelled', note: 'retired' });
+      await d.notify(o.chat_id, o.kind === 'stop'
+        ? `Order #${o.num} (stop loss ${tokenName(d, o.category)}) was closed: stop-loss orders are no longer offered. Nothing was traded.`
+        : `Order #${o.num} (${o.kind} ${tokenName(d, o.category)}) was closed: limit orders now live on-chain with their funds locked in. Nothing was traded; place it again to use the new kind.`).catch(() => undefined);
       continue;
     }
     if (busyUsers.has(`${o.user_id}:${o.wallet_id ?? 0}`) || !d.signer) continue;
@@ -54,10 +66,9 @@ export async function runOrderTick(d: WatcherDeps): Promise<{ checked: number; f
     if (!prices.has(o.category)) prices.set(o.category, await d.price(o.category).catch(() => null));
     const p = prices.get(o.category);
     if (!p || !triggered(o, p.price)) { armed.delete(o.id); continue; }
-    // Anti stop-hunt: a trading order fires only if its trigger also held on
-    // the previous tick (~20 s apart), so a one-block price spike can't trip it.
-    // Once confirmed it stays armed while the trigger holds (a later "impact
-    // too high, waiting" skip must not restart the confirmation).
+    // A trading order fires only if its trigger also held on the previous tick
+    // (~20 s apart), so a one-block spike can't trip it. Once confirmed it stays
+    // armed while the trigger holds.
     if (o.kind !== 'alert' && (d.confirmTicks ?? 2) > 1) {
       const n = Math.min((armed.get(o.id) ?? 0) + 1, d.confirmTicks ?? 2);
       armed.set(o.id, n);
@@ -76,41 +87,47 @@ export async function runOrderTick(d: WatcherDeps): Promise<{ checked: number; f
     }
 
     const vault = d.vaultFor(o.user_id, o.wallet_id);
-    if (!vault) {
-      d.update(o.id, { status: 'failed', note: 'no vault' });
-      continue;
-    }
+    if (!vault || !d.signer.fillOrder) continue;
 
-    // A % sell is sized on ALL coins of the token (what the signer sells).
-    const held = o.side === 'sell' ? tokenCoins(await d.vaultCoins(vault), o.category) : [];
-    const plan = orderMinOut(o, p.pools ?? p.pool, d.quote, held, vault.params.maxSellBps);
-    if ('skip' in plan) {
-      if (plan.skip === 'no tokens to sell') {
-        d.update(o.id, { status: 'failed', note: plan.skip });
-        await d.notify(o.chat_id, `Order #${o.num} (${o.kind} ${tokenName(d, o.category)}) triggered but your vault holds none of that token, so it was closed.`).catch(() => undefined);
-      } else if (o.note !== plan.skip) d.update(o.id, { note: plan.skip });
-      continue;
-    }
-
+    // On-chain order: the signer fills each coin through the pools; the contract
+    // only lets it pay the wallet at the order's price or better.
     busyUsers.add(`${o.user_id}:${o.wallet_id ?? 0}`);
-    const r: TradeResult = await d.signer.trade({ vault: vault.json, ...plan.req });
-    if (r.ok) {
-      armed.delete(o.id);
-      filled++;
-      d.update(o.id, { status: 'filled', note: null, txid: r.txid });
-      await d.notify(o.chat_id, `Order #${o.num} filled (${o.kind} ${tokenName(d, o.category)}). ${tradeDoneText(d.tokens, r, await decOfOrder(d, o.category))}`).catch(() => undefined);
-      // Prices moved: re-read next time this token comes up.
-      prices.delete(o.category);
-    } else if (RETRYABLE.has(r.code)) {
-      const note = r.code === 'slippage' ? 'triggered, price slipped, retrying'
-        : r.code === 'budget' ? 'triggered, daily budget used up, waiting for it to reset'
-        : r.code.replace(/_/g, ' ');
-      if (o.note !== note) d.update(o.id, { note });
-    } else {
-      armed.delete(o.id);
-      d.update(o.id, { status: 'failed', note: r.code });
-      await d.notify(o.chat_id, `Order #${o.num} (${o.kind} ${tokenName(d, o.category)}) could not run: ${explainFailure(r)}`).catch(() => undefined);
+    let left = coinsOf(o);
+    const results: TradeResult[] = [];
+    let note: string | null = o.note;
+    for (const c of coinsOf(o)) {
+      const r = await d.signer.fillOrder(vault.json, c);
+      if (r.ok) { results.push(r); left = left.filter(x => x !== c && !(x.txid === c.txid && x.vout === c.vout)); continue; }
+      if (r.code === 'gone') { left = left.filter(x => !(x.txid === c.txid && x.vout === c.vout)); note = 'filled on-chain'; continue; }
+      note = r.code === 'not_reached' ? 'triggered, waiting for the pools to reach the price'
+        : RETRYABLE.has(r.code) ? r.code.replace(/_/g, ' ') : `fill failed: ${r.code}`;
+      break;
     }
+    if (left.length !== coinsOf(o).length) d.update(o.id, { onchain: JSON.stringify(left), note });
+    else if (note !== o.note) d.update(o.id, { note });
+    if (results.length) {
+      filled++;
+      prices.delete(o.category);
+      const dec = await decOfOrder(d, o.category);
+      for (const r of results) if (r.ok) await d.notify(o.chat_id, `Order #${o.num} filled on-chain (${o.kind} ${tokenName(d, o.category)}). ${tradeDoneText(d.tokens, r, dec)}`).catch(() => undefined);
+    }
+    if (left.length === 0) {
+      armed.delete(o.id);
+      d.update(o.id, { status: 'filled', note: results.length ? null : note, txid: results.at(-1)?.ok ? (results.at(-1) as Extract<TradeResult, { ok: true }>).txid : null, onchain: '[]' });
+    }
+  }
+
+  // Closing pass: cancelled / expired orders whose coins are still on-chain go back to the wallet.
+  for (const o of d.closing?.() ?? []) {
+    const vault = d.vaultFor(o.user_id, o.wallet_id);
+    if (!vault || !d.signer?.cancelOrder) continue;
+    let left = coinsOf(o);
+    for (const c of coinsOf(o)) {
+      const r = await d.signer.cancelOrder(vault.json, c);
+      if (r.ok || r.code === 'gone') left = left.filter(x => !(x.txid === c.txid && x.vout === c.vout));
+      else { if (o.note !== `returning funds: ${r.code}`) d.update(o.id, { note: `returning funds: ${r.code}`, onchain: JSON.stringify(left) }); break; }
+    }
+    if (left.length !== coinsOf(o).length) d.update(o.id, { onchain: JSON.stringify(left), note: left.length ? o.note : 'funds back in the wallet' });
   }
   return { checked: orders.length, filled };
 }

@@ -11,11 +11,12 @@
 //   /limit sell <token> <pct>% <+25% | -20% | @price>
 //   /dip <token> <tBCH each> 10,25,50        buy ladder below the current price
 //   /tp <token> <pct each>% 25,50,100        take-profit ladder above
-//   /stop <token> <pct>% <drop>              stop loss, e.g. /stop ${EX()} 50% 20
 //   /orders, /cancel <n|all>       (n = the user's own order number, see db num)
 import type { Pool } from '../vault/vendor/pools.js';
 import type { Wallet } from '../vault/wallet-record.js';
-import { sellQuote, type ChainCoin, type TokenInfo, type TokenMeta } from '../vault/market.js';
+import { afterFee, platformFeeBps, sellQuote, sellSizes, TRADE_FEE_RESERVE, type ChainCoin, type TokenInfo, type TokenMeta } from '../vault/market.js';
+import { TOKEN_COIN_SATS } from '../vault/vendor/wallet.js';
+import type { OrderCoin } from '../signer/orders.js';
 import type { Money } from './fiat.js';
 import type { SignerClient } from '../vault/signer-client.js';
 import type { TradeRequest, TradeResult } from '../signer/policy.js';
@@ -31,7 +32,6 @@ const EX = () => (net().testCoins ? 'TEST' : 'TOKEN');
 export const TRADE_COMMANDS = new Set(['tokens', 'price', 'buy', 'sell', 'confirm', 'limit', 'dip', 'tp', 'stop', 'orders', 'cancel']);
 
 export const DEFAULT_SLIPPAGE_BPS = 200;   // market + limit orders: 2%
-export const STOP_SLIPPAGE_BPS = 1000;     // stop losses: 10% (they must fill in a falling market)
 export const ORDER_TTL_DAYS = 7;
 export const MAX_OPEN_ORDERS = 20;
 const CONFIRM_TTL_MS = 2 * 60_000;
@@ -85,6 +85,53 @@ const pending = new Map<number, Pending>();
 const label = (book: TokenBook, c: string) => book.list.find(t => t.category === c)?.name ?? shortCat(c);
 
 /** Token amounts of every (fungible) coin of `category` in the wallet: a % sell is sized on all of them. */
+// ---- On-chain limit orders ----
+
+/** Network fee a take-profit fill pays out of its proceeds (per order coin), reserved in its minimum. */
+export const ORDER_FILL_FEE_RESERVE = 2_000n;
+
+/**
+ * The on-chain minimum for an order at `trigger` (sats per raw token unit),
+ * with the same fee accounting as a spot trade, so the order fills when the
+ * market reaches the trigger:
+ *   buy:  the BCH a fill can route (amount after Minty's fee, minus the wallet's
+ *         token coin and a miner-fee reserve) / trigger  -> min tokens;
+ *   sell: tokens x trigger, after Minty's fee and the fill's miner fee -> min sats.
+ */
+export function orderMinOutFor(side: 'buy' | 'sell', amount: bigint, trigger: number, feeBps: bigint = platformFeeBps()): bigint {
+  if (!(trigger > 0)) return 0n;
+  if (side === 'buy') {
+    const usable = afterFee(amount, feeBps) - TOKEN_COIN_SATS - TRADE_FEE_RESERVE;
+    return usable > 0n ? BigInt(Math.floor(Number(usable) / trigger)) : 0n;
+  }
+  const gross = BigInt(Math.floor(Number(amount) * trigger));
+  const net = (gross * 10_000n) / (10_000n + feeBps) - ORDER_FILL_FEE_RESERVE;
+  return net > 0n ? net : 0n;
+}
+
+export type PlaceOutcome = { ok: true; coins: OrderCoin[]; minOut: bigint } | { ok: false; message: string };
+
+/**
+ * Places an on-chain order through the signer (the funds leave the wallet into
+ * order coins). buy: `amount` = sats; sell: `amount` = bps of the holding.
+ */
+export async function placeOnchainOrder(deps: TradeDeps, vault: UserVault, side: 'buy' | 'sell', category: string, amount: bigint, trigger: number): Promise<PlaceOutcome> {
+  if (!deps.signer?.placeOrder) return { ok: false, message: 'on-chain orders are not switched on (signer too old)' };
+  let minOut: bigint;
+  if (side === 'buy') minOut = orderMinOutFor('buy', amount, trigger);
+  else {
+    const held = tokenCoins(await deps.vaultCoins(vault), category);
+    const tokens = sellSizes(held, amount, vault.params.maxSellBps).reduce((t, x) => t + x, 0n);
+    if (tokens <= 0n) return { ok: false, message: 'this wallet holds none of that token' };
+    const coins = sellSizes(held, amount, vault.params.maxSellBps).filter(x => x > 0n).length;
+    minOut = orderMinOutFor('sell', tokens, trigger) - ORDER_FILL_FEE_RESERVE * BigInt(Math.max(0, coins - 1));
+  }
+  if (minOut <= 0n) return { ok: false, message: 'that order is too small to cover its fees' };
+  const r = await deps.signer.placeOrder({ vault: vault.json, side, category, amount: amount.toString(), minOut: minOut.toString() });
+  if (!r.ok) return { ok: false, message: explainFailure(r) };
+  return { ok: true, coins: r.orders, minOut };
+}
+
 export function tokenCoins(coins: ChainCoin[], category: string): bigint[] {
   return coins.filter(c => c.token?.category === category && !c.token.nft).map(c => c.token!.amount);
 }
@@ -101,6 +148,10 @@ export function explainFailure(r: Extract<TradeResult, { ok: false }>): string {
     case 'stale_coin': return 'the network was a moment behind, try again in a few seconds.';
     case 'no_state': return "your vault is still being set up on-chain, try again in a few seconds.";
     case 'slippage': return 'the price moved past your limit, nothing was traded.';
+    case 'bad_price': return "that price is far below the market (it would sell or buy at a giveaway), so it wasn't placed.";
+    case 'not_reached': return 'the pools have not reached the order price yet.';
+    case 'gone': return 'the order is no longer on-chain (already filled or returned).';
+    case 'operator_needs_funding': return "Minty's operator wallet needs a top-up to place take-profit orders. Try again later.";
     case 'not_allowed': return "this wallet only trades tokens on Minty's top list, and this one isn't on it. Make a wallet with 'Any token' (🛠 Custom) to trade it.";
     case 'allowlist_mismatch': return 'your wallet was made with a token list the signer no longer knows. Withdraw, archive it, and create a new wallet.';
     case 'signer_unreachable': return 'the trading signer is offline right now. Try again shortly.';
@@ -200,26 +251,33 @@ Send /confirm within 2 minutes to sell.`;
 
   if (ctx.command === 'orders') {
     const open = deps.orders.list(ctx.userId, 'open');
-    if (open.length === 0) return 'No open orders. Try /limit, /dip, /tp or /stop.';
+    if (open.length === 0) return 'No open orders. Try /limit, /dip or /tp.';
     const decs = new Map(await Promise.all([...new Set(open.map(o => o.category))].map(async c => [c, await decOf(c)] as const)));
     return `Open orders:\n${open.map(o => orderLine(book, o, undefined, decs.get(o.category) ?? 0)).join('\n')}\n\nCancel with /cancel <number> or /cancel all`;
   }
 
   if (ctx.command === 'cancel') {
-    if (a[0] === 'all') return `Cancelled ${deps.orders.cancel(ctx.userId, null)} order(s).`;
+    if (a[0] === 'all') return `Cancelled ${deps.orders.cancel(ctx.userId, null)} order(s). Locked funds go back to your wallet within a minute.`;
     const id = Number(a[0]);
     if (!Number.isInteger(id) || id <= 0) return 'Usage: /cancel <order number> or /cancel all';
-    return deps.orders.cancel(ctx.userId, id) ? `Cancelled order #${id}.` : `No open order #${id}.`;
+    return deps.orders.cancel(ctx.userId, id) ? `Cancelled order #${id}. Any funds it locked go back to your wallet within a minute.` : `No open order #${id}.`;
   }
 
-  // Orders: /limit, /dip, /tp, /stop
+  // Orders: /limit, /dip, /tp (/stop is retired and answers with a short note)
   if (deps.orders.list(ctx.userId, 'open').length >= MAX_OPEN_ORDERS) return `You have ${MAX_OPEN_ORDERS} open orders, the maximum. Cancel some first.`;
   const expires = new Date(now + ORDER_TTL_DAYS * 86_400_000).toISOString();
   const base = { user_id: ctx.userId, chat_id: ctx.chatId, expires_at: expires };
 
+  // Limit buys and take-profits are ON-CHAIN: the funds move into an order coin
+  // whose contract only releases them at your price (or back to you on cancel).
+  const placeLine = (num: number, r: Extract<PlaceOutcome, { ok: true }>) =>
+    `Order #${num} placed on-chain (${r.coins.length > 1 ? `${r.coins.length} coins` : r.coins[0].txid.slice(0, 10) + '…'}). Its funds are locked in the order until it fills or you cancel it (/cancel ${num}: back to your wallet).`;
+
+  if (ctx.command === 'stop') return 'Stop-loss orders are not available. Use /limit sell for a take-profit, or sell now with /sell.';
+
   if (ctx.command === 'limit') {
     const side = a[0];
-    if (side !== 'buy' && side !== 'sell') return `Usage:\n/limit buy <token> <${net().unit}> <-10% | @price>\n/limit sell <token> <pct>% <+25% | -20% | @price>`;
+    if (side !== 'buy' && side !== 'sell') return `Usage:\n/limit buy <token> <${net().unit}> <-10% | @price>\n/limit sell <token> <pct>% <+25% | @price>`;
     const t = resolveToken(book, a[1]);
     if ('error' in t) return t.error;
     const [p, dec] = await Promise.all([deps.price(t.category), decOf(t.category)]);
@@ -232,16 +290,19 @@ Send /confirm within 2 minutes to sell.`;
       const sats = parseBchAmount(a[2]);
       if (!sats) return `Usage: /limit buy <token> <${net().unit}> <-10% | @price>`;
       if (sats > params.maxTradeLossSats - 3_000n) return `That's over your vault's per-trade cap (${fmtBch(params.maxTradeLossSats - 3_000n)}).`;
-      if (trig.price >= p.price) return `A limit buy triggers when the price drops to it. ${px(trig.price, dec)} isn't below the current ${px(p.price, dec)}; use /buy for now.`;
-      const id = deps.orders.create({ ...base, side: 'buy', category: t.category, amount: sats.toString(), trigger_price: trig.price, direction: 'below', ref_price: p.price, slippage_bps: DEFAULT_SLIPPAGE_BPS, kind: 'limit' });
-      return `Order #${id}: buy ${fmtBch(sats)} of ${t.label} when the price is at or below ${px(trig.price, dec)} sats (now ${px(p.price, dec)}). Expires in ${ORDER_TTL_DAYS} days. /orders`;
+      if (trig.price >= p.price) return `A limit buy waits for the price to drop to it. ${px(trig.price, dec)} isn't below the current ${px(p.price, dec)}; use /buy for now.`;
+      const r = await placeOnchainOrder(deps, ctx.vault, 'buy', t.category, sats, trig.price);
+      if (!r.ok) return `Not placed: ${r.message}`;
+      const id = deps.orders.create({ ...base, side: 'buy', category: t.category, amount: sats.toString(), trigger_price: trig.price, direction: 'below', ref_price: p.price, slippage_bps: 0, kind: 'limit', onchain: JSON.stringify(r.coins) });
+      return `Buy ${fmtBch(sats)} of ${t.label} at or below ${px(trig.price, dec)} sats (now ${px(p.price, dec)}). Expires in ${ORDER_TTL_DAYS} days.\n${placeLine(id, r)}`;
     }
     const bps = parsePercent(a[2]);
     if (!bps || bps > params.maxSellBps) return `Usage: /limit sell <token> <pct>% <trigger>, pct up to ${maxSellPct}%`;
-    const dir = trig.price > p.price ? 'above' : 'below';
-    const kind = dir === 'above' ? 'limit' : 'stop';
-    const id = deps.orders.create({ ...base, side: 'sell', category: t.category, amount: bps.toString(), trigger_price: trig.price, direction: dir, ref_price: p.price, slippage_bps: dir === 'above' ? DEFAULT_SLIPPAGE_BPS : STOP_SLIPPAGE_BPS, kind });
-    return `Order #${id}: sell ${Number(bps) / 100}% of your ${t.label} when the price is ${dir === 'above' ? 'at or above' : 'at or below'} ${px(trig.price, dec)} sats (now ${px(p.price, dec)}). /orders`;
+    if (trig.price <= p.price) return `A take-profit waits for the price to rise to it. ${px(trig.price, dec)} isn't above the current ${px(p.price, dec)}; use /sell for now.`;
+    const r = await placeOnchainOrder(deps, ctx.vault, 'sell', t.category, bps, trig.price);
+    if (!r.ok) return `Not placed: ${r.message}`;
+    const id = deps.orders.create({ ...base, side: 'sell', category: t.category, amount: bps.toString(), trigger_price: trig.price, direction: 'above', ref_price: p.price, slippage_bps: 0, kind: 'tp', onchain: JSON.stringify(r.coins) });
+    return `Sell ${Number(bps) / 100}% of your ${t.label} at or above ${px(trig.price, dec)} sats (now ${px(p.price, dec)}).\n${placeLine(id, r)}`;
   }
 
   if (ctx.command === 'dip' || ctx.command === 'tp') {
@@ -250,30 +311,30 @@ Send /confirm within 2 minutes to sell.`;
     const levels = parseLevels(a[2]);
     const [p, dec] = await Promise.all([deps.price(t.category), decOf(t.category)]);
     if (!p) return `${t.label} has no pool right now (Cauldron or Guanaco).`;
+    const lines: string[] = [];
     if (ctx.command === 'dip') {
       const sats = parseBchAmount(a[1]);
       if (!sats || !levels || levels.some(l => l >= 100)) return `Usage: /dip <token> <${net().unit} per step> <drops>, e.g. /dip ${EX()} 0.001 10,25,50`;
       if (sats > params.maxTradeLossSats - 3_000n) return `Each step must be under your vault's per-trade cap (${fmtBch(params.maxTradeLossSats - 3_000n)}).`;
-      const ids = levels.map(l => deps.orders.create({ ...base, side: 'buy', category: t.category, amount: sats.toString(), trigger_price: p.price * (1 - l / 100), direction: 'below', ref_price: p.price, slippage_bps: DEFAULT_SLIPPAGE_BPS, kind: 'dip' }));
-      return `Buy-the-dip ladder for ${t.label} (now ${px(p.price, dec)}):\n${levels.map((l, i) => `#${ids[i]}  -${l}% -> buy ${fmtBch(sats)} at ${px(p.price * (1 - l / 100), dec)}`).join('\n')}\n\nEach step needs its own confirmed vault coin moment (one trade per coin per block). /orders`;
+      for (const l of levels) {
+        const price = p.price * (1 - l / 100);
+        const r = await placeOnchainOrder(deps, ctx.vault, 'buy', t.category, sats, price);
+        if (!r.ok) { lines.push(`-${l}%: not placed (${r.message})`); break; }
+        const id = deps.orders.create({ ...base, side: 'buy', category: t.category, amount: sats.toString(), trigger_price: price, direction: 'below', ref_price: p.price, slippage_bps: 0, kind: 'dip', onchain: JSON.stringify(r.coins) });
+        lines.push(`#${id}  -${l}% -> buy ${fmtBch(sats)} at ${px(price, dec)} (on-chain)`);
+      }
+      return `Buy-the-dip ladder for ${t.label} (now ${px(p.price, dec)}):\n${lines.join('\n')}\n\nFunds for each step are locked in its order until it fills or you /cancel it. /orders`;
     }
     const bps = parsePercent(a[1]);
     if (!bps || !levels || bps > params.maxSellBps) return `Usage: /tp <token> <pct per step>% <rises>, e.g. /tp ${EX()} 25% 25,50,100 (pct up to ${maxSellPct}%)`;
-    const ids = levels.map(l => deps.orders.create({ ...base, side: 'sell', category: t.category, amount: bps.toString(), trigger_price: p.price * (1 + l / 100), direction: 'above', ref_price: p.price, slippage_bps: DEFAULT_SLIPPAGE_BPS, kind: 'tp' }));
-    return `Take-profit ladder for ${t.label} (now ${px(p.price, dec)}):\n${levels.map((l, i) => `#${ids[i]}  +${l}% -> sell ${Number(bps) / 100}% of holding at ${px(p.price * (1 + l / 100), dec)}`).join('\n')}\n\n/orders`;
-  }
-
-  if (ctx.command === 'stop') {
-    const t = resolveToken(book, a[0]);
-    if ('error' in t) return t.error;
-    const bps = parsePercent(a[1]);
-    const drop = Number((a[2] ?? '').replace(/^-/, '').replace(/%$/, ''));
-    if (!bps || bps > params.maxSellBps || !(drop > 0 && drop < 100)) return `Usage: /stop <token> <pct to sell>% <drop %>, e.g. /stop ${EX()} 50% 20 (pct up to ${maxSellPct}%)`;
-    const [p, dec] = await Promise.all([deps.price(t.category), decOf(t.category)]);
-    if (!p) return `${t.label} has no pool right now (Cauldron or Guanaco).`;
-    const trig = p.price * (1 - drop / 100);
-    const id = deps.orders.create({ ...base, side: 'sell', category: t.category, amount: bps.toString(), trigger_price: trig, direction: 'below', ref_price: p.price, slippage_bps: STOP_SLIPPAGE_BPS, kind: 'stop' });
-    return `Order #${id}: stop loss, sell ${Number(bps) / 100}% of your ${t.label} if the price falls to ${px(trig, dec)} sats (-${drop}%, now ${px(p.price, dec)}). Fills with up to 10% slippage so it can still exit in a fast drop. /orders`;
+    for (const l of levels) {
+      const price = p.price * (1 + l / 100);
+      const r = await placeOnchainOrder(deps, ctx.vault, 'sell', t.category, bps, price);
+      if (!r.ok) { lines.push(`+${l}%: not placed (${r.message})`); break; }
+      const id = deps.orders.create({ ...base, side: 'sell', category: t.category, amount: bps.toString(), trigger_price: price, direction: 'above', ref_price: p.price, slippage_bps: 0, kind: 'tp', onchain: JSON.stringify(r.coins) });
+      lines.push(`#${id}  +${l}% -> sell ${Number(bps) / 100}% of the rest at ${px(price, dec)} (on-chain)`);
+    }
+    return `Take-profit ladder for ${t.label} (now ${px(p.price, dec)}):\n${lines.join('\n')}\n\n/orders`;
   }
 
   return 'Unknown trading command.';
@@ -290,35 +351,6 @@ export function orderLine(book: TokenBook, o: TelegramOrderRow, m?: Pick<Money, 
 }
 
 // ---- Order execution (used by the watcher) ----
-
-/**
- * Decides whether a triggered order can go now, and with what minimum output.
- * Returns null when the trade would fill worse than the order allows (keep it open).
- */
-export function orderMinOut(o: TelegramOrderRow, pool: Pool | Pool[], quote: TradeDeps['quote'], heldCoins: bigint[], maxSellBps: bigint = 10_000n): { req: Omit<TradeRequest, 'vault'>; expectedOut: bigint } | { skip: string } {
-  if (o.side === 'buy') {
-    const sats = BigInt(o.amount);
-    const q = quote(pool, 'buy', sats);
-    // Never pay more than trigger price + slippage on average, even if impact is big.
-    const limitTokens = BigInt(Math.floor(Number(sats) / (o.trigger_price * (1 + o.slippage_bps / 10000))));
-    const minOut = applySlip(q.out, o.slippage_bps) > limitTokens ? applySlip(q.out, o.slippage_bps) : limitTokens;
-    if (q.out < minOut) return { skip: 'price impact too high at this size, waiting' };
-    return { req: { side: 'buy', category: o.category, amount: o.amount, minOut: minOut.toString() }, expectedOut: q.out };
-  }
-  // Sized and priced exactly as the signer plans it (coin split, a miner fee per tx).
-  const sq = sellQuote(pool, heldCoins, BigInt(o.amount), maxSellBps);
-  if (!sq) return { skip: 'no tokens to sell' };
-  const { tokens } = sq;
-  const q = { out: sq.out };
-  if (q.out <= 0n) return { skip: 'too small to cover the network fee, waiting' };
-  let minOut = applySlip(q.out, o.slippage_bps);
-  if (o.direction === 'above') {
-    const floor = BigInt(Math.floor(Number(tokens) * o.trigger_price * (1 - o.slippage_bps / 10000)));
-    if (q.out < floor) return { skip: 'price impact too high at this size, waiting' };
-    if (floor > minOut) minOut = floor;
-  }
-  return { req: { side: 'sell', category: o.category, amount: o.amount, amountKind: 'bps', minOut: minOut.toString() }, expectedOut: q.out };
-}
 
 export function triggered(o: TelegramOrderRow, price: number): boolean {
   return o.direction === 'below' ? price <= o.trigger_price : price >= o.trigger_price;

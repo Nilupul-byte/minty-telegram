@@ -21,7 +21,7 @@ import { RateFeed } from './fiat.js';
 import {
   markTelegramUpdateSeen, logTelegramMessage, getRecentTelegramMessages, getTelegramUsage,
   isTelegramChatEnabled, setTelegramChatEnabled, getTelegramVault, createTelegramVault, deleteTelegramVault,
-  createTelegramOrder, listTelegramOrders, cancelTelegramOrders, openTelegramOrders, updateTelegramOrder,
+  createTelegramOrder, listTelegramOrders, cancelTelegramOrders, openTelegramOrders, closingTelegramOrders, updateTelegramOrder,
   listWallets, getWallet, activeWallet, addWallet, archiveWallet, getUserSettings, updateUserSettings,
 } from '../db/index.js';
 import { sendPanel, editPanel, answerCallback, deletePanel } from './api.js';
@@ -74,6 +74,7 @@ export async function initTelegram(): Promise<void> {
     startOrderWatcher({
       ...tradeDeps,
       open: openTelegramOrders,
+      closing: closingTelegramOrders,
       update: updateTelegramOrder,
       vaultFor: userVault,
       notify: async (chatId, text) => {

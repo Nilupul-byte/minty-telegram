@@ -59,6 +59,14 @@ One process = one network. `src/network.ts` holds the gate and the labels:
 - Token list: `SIGNER_ALLOWLIST` (current, given to new wallets) must equal the bot's `VAULT_ALLOWLIST`, same order. Each wallet stores the list's root on-chain for life, so when the list changes, move the old one into `SIGNER_ALLOWLIST_PREVIOUS` (`;` between lists) or its Top-list wallets stop trading (`allowlist_mismatch`; withdraw still works). Default (any-token) wallets aren't affected.
 - Deploy: a separate Railway project (own signer, bot, volumes, answer service) so chipnet keeps running. New bot token from @BotFather.
 
+## On-chain limit orders (limit buys, take-profits)
+
+- Limit buys (`/limit buy`, `/dip`, 🟢 Dip) and take-profits (`/limit sell` above the price, `/tp`, 💰 TP) are **MintyOrder coins** (minty-vault `contracts/MintyOrder.cash`). Placing one moves the funds out of the wallet into the order coin (a budgeted wallet trade: same per-trade cap and daily budget as a spot trade); they stay locked there until it fills or is cancelled.
+- Fill: the watcher sees the trigger (twice, ~20 s apart) and asks the signer (`POST /order/fill`) to fill through the pools; the contract only lets a fill pay the wallet at least the order's price, and anyone else may fill it too (then the coin is `gone` and the order closes as filled). Cancel / expiry: the closing pass asks the signer (`POST /order/cancel`) to return the coin to the wallet. The keyless `refund()` to the owner's own address opens 144 blocks after placement (rescue path).
+- The order row keeps its coins in `telegram_orders.onchain` (JSON `OrderCoin[]`); it is written only after the signer placed them.
+- The minimum is computed from the trigger with spot-trade fee accounting (`orderMinOutFor`); the signer refuses a price under half the market (`bad_price`). Take-profits on several coins make one order coin per wallet coin.
+- **Stop-losses are retired** (2026-11-21): an order selling below market can't be an on-chain offer. Open stops and pre-on-chain trading orders are closed with a message (nothing traded). Price alerts stay (they never trade).
+
 ## Token decimals and icons
 
 - Everything internal is in raw token units (pool math, orders, triggers, the signer). Screens show whole tokens and prices per whole token using the token's published decimals (`market.meta()`: Cauldron indexer BCMR, cached 24 h, 0 when unknown). Typed inputs that are absolute (`/limit … @price`, "withdraw some tokens") are converted back to raw.

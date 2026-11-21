@@ -272,12 +272,14 @@ describe('vendored contract', () => {
     for (const [mine, theirs] of [
       ['../vendor/MintyVault.json', 'contracts/MintyVault.json'],
       ['../vendor/MintyVaultState.json', 'contracts/MintyVaultState.json'],
+      ['../vendor/MintyOrder.json', 'contracts/MintyOrder.json'],
       ['../vendor/pools.ts', 'src/pools.ts'],
       ['../vendor/router.ts', 'src/router.ts'],
       ['../vendor/discovery.ts', 'src/discovery.ts'],
       ['../vendor/allowlist.ts', 'src/allowlist.ts'],
       ['../vendor/wallet.ts', 'src/wallet.ts'],
       ['../vendor/rescue.ts', 'src/rescue.ts'],
+      ['../vendor/order.ts', 'src/order.ts'],
     ]) {
       // wallet.ts / rescue.ts import artifacts from ../contracts/ upstream, ./ in the vendor dir.
       const upstream = readFileSync(path.join(vaultRepo, theirs), 'utf-8').replaceAll("'../contracts/", "'./");

@@ -66,6 +66,7 @@ export function computeStats({ events, prices = new Map(), holdings, liquidation
 
   for (const e of [...events].sort((a, b) => a.at - b.at)) {
     if (e.type === 'wallet') { walletsCreated++; continue; }
+    if (e.type === 'order') continue; // bookkeeping; a fill also writes a 'trade' event
     if (e.type === 'withdraw') {
       // A token withdrawal removes tokens at cost (no PnL).
       if (e.category && e.tokens) {

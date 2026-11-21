@@ -16,7 +16,13 @@ export type LedgerEvent =
     /** BCH side per DEX venue ("Cauldron", "Guanaco 0.05%", ...). */
     venueSats?: Record<string, string>;
   }
-  | { type: 'withdraw'; at: number; wallet: string; sats: string; category?: string; tokens?: string; txid: string };
+  | { type: 'withdraw'; at: number; wallet: string; sats: string; category?: string; tokens?: string; txid: string }
+  /**
+   * On-chain limit order lifecycle. A fill ALSO writes a 'trade' event (that is
+   * what stats and PnL count); 'order' events are bookkeeping only.
+   * place: sats = BCH that left the wallet (buy: amount + miner fee) / tokens moved (sell).
+   */
+  | { type: 'order'; at: number; wallet: string; action: 'place' | 'fill' | 'cancel'; side: 'buy' | 'sell'; category: string; txid: string; orderTxid: string; orderVout: number; minOut: string; sats?: string; tokens?: string; platformFee?: string; minerFee?: string };
 
 export class Ledger {
   constructor(private file: string) {}
