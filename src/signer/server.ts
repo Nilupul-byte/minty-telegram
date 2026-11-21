@@ -646,6 +646,8 @@ const server = createServer(async (req, res) => {
       : req.url === '/withdraw'
         ? await serialized(() => withdrawSome(body as WithdrawRequest))
         : await serialized(() => newVault(body as NewVaultRequest));
+    // Log refusals too (code + message only, never request contents): the bot's reply goes to the user, not to a log.
+    if (result && typeof result === 'object' && 'ok' in result && result.ok === false) console.warn(`[signer] ${req.url} refused: ${(result as { code: string }).code} ${(result as { message?: string }).message ?? ''}`.slice(0, 300));
     send(res, 200, result);
   } catch (err) {
     console.error(`[signer] ${req.url} failed:`, err);
