@@ -52,7 +52,7 @@ export function orderFilledText(o: TelegramOrderRow, r: Extract<TradeResult, { o
   const what = r.side === 'buy'
     ? `Bought ${fmtTokens(BigInt(r.tokens), dec)} ${name} with the ${amt(BigInt(o.amount))} the order locked.`
     : `Sold ${fmtTokens(BigInt(r.tokens), dec)} ${name}: ${amt(BigInt(r.vaultSatsDelta))} went to your wallet, after fees.`;
-  const fees = `Fees: Minty ${r.platformFee ?? '0'} sats${r.side === 'buy' ? ' (paid when placed)' : ''}, network ${r.minerFee} sats${r.protocolFee && r.protocolFee !== '0' ? `, DEX ${r.protocolFee} sats` : ''}.`;
+  const fees = `Fees: Minty ${r.platformFee ?? '0'} sats, network ${r.minerFee} sats${r.protocolFee && r.protocolFee !== '0' ? `, DEX ${r.protocolFee} sats` : ''}.`;
   const price = r.priceBefore > 0 && r.priceAfter > 0 ? `\nPrice per ${name}: ${px(r.priceBefore)} -> ${px(r.priceAfter)}${r.venues?.length ? ` via ${r.venues.join(' + ')}` : ''}.` : '';
   return `✅ Order #${o.num} filled on-chain (${kind} ${name}).\n${what}${price}\n${fees}\n${net().explorerTx}${r.txid}${m ? m.note().replace(/<\/?i>/g, '') : ''}`;
 }

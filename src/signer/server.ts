@@ -467,8 +467,9 @@ async function placeOrder(req: OrderPlaceRequest): Promise<OrderPlaceResult> {
 
   if (req.side === 'buy') {
     const amount = BigInt(req.amount);
-    // What a fill can route: the order coin minus the token coin's BCH and a fee reserve.
-    const usable = afterFee(amount, feeBps) - TOKEN_COIN_SATS - TRADE_FEE_RESERVE;
+    // What a fill can route: the order coin minus the token coin's BCH and a fee
+    // reserve, minus Minty's fee (charged at fill, not here: a cancelled order costs nothing).
+    const usable = afterFee(amount - TOKEN_COIN_SATS - TRADE_FEE_RESERVE, feeBps);
     if (usable <= 0n) return { ok: false, code: 'too_small', message: 'order too small' };
     const market0 = planOrder(pools, 'buy', [usable], 0n)?.expected ?? 0n;
     if (!orderPriceSane(minOut, market0)) return { ok: false, code: 'bad_price', message: `order price is far below market (asks ${minOut}, market gives ${market0})` };
@@ -480,7 +481,7 @@ async function placeOrder(req: OrderPlaceRequest): Promise<OrderPlaceResult> {
     if (!st) return { ok: false, code: 'no_state', message: "the wallet's state NFT was not found" };
     let p;
     try {
-      p = buildPlaceOrder({ provider: market.provider, params, contracts, vaultUtxo: asUtxo(coin), stateUtxo: asUtxo(st), terms: terms(minOut), amount, tradingSigner, locktime: (await market.medianTimePast()) - 1, ...(platformFee ? { platformFee } : {}) });
+      p = buildPlaceOrder({ provider: market.provider, params, contracts, vaultUtxo: asUtxo(coin), stateUtxo: asUtxo(st), terms: terms(minOut), amount, tradingSigner, locktime: (await market.medianTimePast()) - 1 });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return { ok: false, code: /budget|trade count/.test(msg) ? 'budget' : 'rejected', message: msg };
@@ -558,14 +559,20 @@ async function fillOrder(r: OrderRefRequest): Promise<TradeResult> {
   if ('ok' in found) return found;
   const { order, coin, fundAddress } = found;
   const pools = await market.pools(order.category);
-  // Route what the coin can give: a buy spends its BCH (minus the wallet's token coin and fees), a sell its tokens.
-  const size = order.side === 'buy' ? coin.satoshis - order.minCoinSats - TRADE_FEE_RESERVE : coin.token?.amount ?? 0n;
+  // Minty's fee is charged at fill. Buy orders placed before 2026-11-22 paid it
+  // at placement (their 'place' ledger entry shows it): never charge those twice.
+  // Unknown placement (no ledger entry): no fee, in the user's favor.
+  const placed = ledger.read(0).find(e => e.type === 'order' && e.action === 'place' && e.orderTxid === coin.txid && e.orderVout === coin.vout) as Extract<ReturnType<Ledger['read']>[number], { type: 'order' }> | undefined;
+  const chargeFee = !!platformFee && (order.side === 'sell' || (!!placed && BigInt(placed.platformFee ?? '0') === 0n));
+  // Route what the coin can give: a buy spends its BCH (minus the wallet's token coin, fees and Minty's fee), a sell its tokens.
+  const buyBudget = coin.satoshis - order.minCoinSats - TRADE_FEE_RESERVE;
+  const size = order.side === 'buy' ? (chargeFee ? afterFee(buyBudget, feeBps) : buyBudget) : coin.token?.amount ?? 0n;
   if (size <= 0n) return { ok: false, code: 'too_small', message: 'order coin too small to fill' };
   const route = bestRoute(pools, order.side, size, { legCost: LEG_COST });
   if (!route) return { ok: false, code: 'no_pool', message: 'no pool for this token' };
   let f;
   try {
-    f = buildFillOrder({ provider: market.provider, order, orderUtxo: asUtxo(coin), legs: route.legs.map(l => ({ pool: l.pool, amount: l.amount })), ...(platformFee && order.side === 'sell' ? { platformFee } : {}) });
+    f = buildFillOrder({ provider: market.provider, order, orderUtxo: asUtxo(coin), legs: route.legs.map(l => ({ pool: l.pool, amount: l.amount })), ...(chargeFee ? { platformFee } : {}) });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, code: /price not reached/.test(msg) ? 'not_reached' : 'rejected', message: msg };
@@ -586,7 +593,6 @@ async function fillOrder(r: OrderRefRequest): Promise<TradeResult> {
   const priceBefore = order.side === 'buy' ? Math.min(...before) : Math.max(...before);
   const priceAfter = order.side === 'buy' ? Math.max(...after) : Math.min(...after);
   // PnL: the wallet's BCH change over the order's life = what came back now minus what left at placement.
-  const placed = ledger.read(0).find(e => e.type === 'order' && e.action === 'place' && e.orderTxid === coin.txid && e.orderVout === coin.vout) as Extract<ReturnType<Ledger['read']>[number], { type: 'order' }> | undefined;
   const leftAtPlace = order.side === 'buy' ? BigInt(placed?.sats ?? coin.satoshis.toString()) : 0n;
   const vaultSatsDelta = f.walletOutput.satoshis - leftAtPlace;
   const venues = [...new Set(route.legs.map(l => poolLabel(l.pool)))];

@@ -161,13 +161,13 @@ describe('trade commands', () => {
     expect(orders.slice(3).map(o => [o.side, o.direction, o.amount, o.kind])).toEqual([['sell', 'above', '2500', 'tp'], ['sell', 'above', '2500', 'tp']]);
   });
 
-  it('the on-chain minimum matches the trigger, with spot-trade fee accounting', async () => {
+  it('the on-chain minimum matches the trigger, with Minty\'s fee taken at fill', async () => {
     const { deps, signer } = makeDeps();
     await cmd(deps, 'limit', 'buy TEST 0.001 @4');
     const req = signer.placeOrder.mock.calls[0][0];
-    // 100,000 sats -> after the 1% fee 99,009, minus the token coin (3,000) and fee reserve (2,000) = 94,009 / 4 sats per token
+    // 100,000 sats minus the token coin (3,000) and fee reserve (2,000) = 95,000; the fill routes it after Minty's 1%: 94,059 / 4 sats per token
     expect(req).toMatchObject({ side: 'buy', category: TEST, amount: '100000' });
-    expect(BigInt(req.minOut)).toBe(BigInt(Math.floor(94_009 / 4)));
+    expect(BigInt(req.minOut)).toBe(BigInt(Math.floor(94_059 / 4)));
     expect(orderMinOutFor('sell', 10_000n, 6, 100n)).toBe((60_000n * 10_000n) / 10_100n - 2_000n);
   });
 

@@ -103,7 +103,8 @@ export const ORDER_FILL_FEE_RESERVE = 2_000n;
 export function orderMinOutFor(side: 'buy' | 'sell', amount: bigint, trigger: number, feeBps: bigint = platformFeeBps()): bigint {
   if (!(trigger > 0)) return 0n;
   if (side === 'buy') {
-    const usable = afterFee(amount, feeBps) - TOKEN_COIN_SATS - TRADE_FEE_RESERVE;
+    // Minty's fee is charged at fill, on what is routed into the pools (the signer sizes it the same way).
+    const usable = afterFee(amount - TOKEN_COIN_SATS - TRADE_FEE_RESERVE, feeBps);
     return usable > 0n ? BigInt(Math.floor(Number(usable) / trigger)) : 0n;
   }
   const gross = BigInt(Math.floor(Number(amount) * trigger));
