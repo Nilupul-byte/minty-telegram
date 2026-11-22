@@ -1,11 +1,9 @@
 // Token decimals (display only; raw units stay internal) and token icons.
-import { describe, it, expect, vi } from 'vitest';
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
+import { describe, it, expect } from 'vitest';
 import { fmtTokens, parseTokenAmount, perWholeToken } from '../telegram/trade-parse.js';
 import { metaFromIndexer } from '../vault/market.js';
-import { IconStore, safeIconUrl } from '../telegram/icons.js';
+import { safeIconUrl } from '../telegram/icons.js';
+import { tokenEmoji } from '../telegram/ui.js';
 
 const CAT = '7cb1787c32ad10ffc21bbf543c4514984e1f6593f7a0f9b9487af51a824fc37a';
 
@@ -45,40 +43,10 @@ describe('icons', () => {
     }
   });
 
-  const img = (type: string, bytes = 100, extra: Record<string, string> = {}) =>
-    vi.fn(async () => new Response(new Uint8Array(bytes), { status: 200, headers: { 'content-type': type, ...extra } }));
-
-  it('stores a reviewed token icon once and serves our copy', async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'icons-'));
-    const f = img('image/webp');
-    const store = new IconStore(dir, 'https://bot.example.com/', f as never);
-    expect(store.urlFor(CAT, 'https://meta.cashmint.cash/a.webp')).toBe('https://meta.cashmint.cash/a.webp'); // not stored yet: its own
-    await store.ensure(CAT, 'https://meta.cashmint.cash/a.webp');
-    await store.ensure(CAT, 'https://meta.cashmint.cash/a.webp');
-    expect(f).toHaveBeenCalledTimes(1);
-    expect(store.urlFor(CAT, null)).toBe(`https://bot.example.com/icons/${CAT}.webp`);
-    expect(store.serve(`${CAT}.webp`)).toMatchObject({ type: 'image/webp' });
-    expect(store.serve('../../etc/passwd')).toBeNull();
-    expect(store.serve(`${'ab'.repeat(32)}.webp`)).toBeNull(); // not one we stored
-    // Survives a restart (files on the volume).
-    expect(new IconStore(dir, 'https://bot.example.com').urlFor(CAT, null)).toContain('/icons/');
-  });
-
-  it('refuses SVG, oversized and unsafe icons (falls back to none)', async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'icons-'));
-    for (const [f, url] of [
-      [img('image/svg+xml'), 'https://a.com/x.svg'],
-      [img('image/png', 600 * 1024), 'https://a.com/big.png'],
-      [img('text/html'), 'https://a.com/x.png'],
-      [img('image/png'), 'http://a.com/x.png'],
-    ] as const) {
-      const store = new IconStore(dir, 'https://bot.example.com', f as never);
-      await store.ensure(CAT, url);
-      expect(store.serve(`${CAT}.svg`)).toBeNull();
-      expect(store.urlFor(CAT, null)).toBeNull();
-    }
-    // A stray file that isn't a raster image is never picked up from disk.
-    writeFileSync(path.join(dir, `${CAT}.svg`), '<svg onload="alert(1)"/>');
-    expect(new IconStore(dir, 'https://bot.example.com').urlFor(CAT, null)).toBeNull();
+  it('token emoji: the custom emoji when we have one, a plain coin otherwise; ids are digits only', () => {
+    const map = { chipnet: { [CAT]: '5368324170671202286', ['b2'.repeat(32)]: '12"><script>' } };
+    expect(tokenEmoji(CAT, map)).toBe('<tg-emoji emoji-id="5368324170671202286">🪙</tg-emoji>');
+    expect(tokenEmoji('c3'.repeat(32), map)).toBe('🪙');
+    expect(tokenEmoji('b2'.repeat(32), map)).toBe('🪙'); // a malformed id is never written into the HTML
   });
 });

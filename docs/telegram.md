@@ -70,7 +70,7 @@ One process = one network. `src/network.ts` holds the gate and the labels:
 ## Token decimals and icons
 
 - Everything internal is in raw token units (pool math, orders, triggers, the signer). Screens show whole tokens and prices per whole token using the token's published decimals (`market.meta()`: Cauldron indexer BCMR, cached 24 h, 0 when unknown). Typed inputs that are absolute (`/limit … @price`, "withdraw some tokens") are converted back to raw.
-- The trade panel shows the token's icon as a small link preview above the card (Telegram fetches the image). For the reviewed list the bot keeps its own copies on the volume (`<db dir>/icons`, served at `/icons/<category>.<ext>`), fetched in the background: https only, no redirects, no internal or IP hosts, raster images only (never SVG), max 512 KB.
+- Token icons are **Telegram custom emoji** (inline, icon-sized, `<tg-emoji>`; bots may send them since Bot API 9.4). `scripts/token-emoji.ts` turns the reviewed tokens' BCMR icons (https or ipfs:// via public gateways, raster only, max 4 MB) into 100x100 PNGs in the set `minty_tokens_by_<bot>` owned by the operator's Telegram account, and writes the ids to `src/telegram/token-emoji.json` (per network, committed). Tokens without one show 🪙. Re-run it when the list changes: `npm i --no-save sharp@0.35.5 && DOTENV_CONFIG_PATH=.env.mainnet npx tsx scripts/token-emoji.ts --owner <telegram id>` (sharp is deliberately not a project dependency, so it never ships in the deploy).
 - The 12 reviewed tokens' pool lists and metadata are refreshed every 4 min in the background, so their panels open without the cold lookup.
 
 ## Going live

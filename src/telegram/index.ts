@@ -17,7 +17,7 @@ import { secretMatches, isValidSecretToken, readLimitsFromEnv } from './routing.
 import type { BotIdentity, TgUpdate } from './types.js';
 import { resolveDryRun } from '../dry-run.js';
 import { mintyAnswerFromEnv } from '../minty/answer-client.js';
-import { RateFeed } from './fiat.js';
+import { isCurrency, makeMoney, RateFeed } from './fiat.js';
 import {
   markTelegramUpdateSeen, logTelegramMessage, getRecentTelegramMessages, getTelegramUsage,
   isTelegramChatEnabled, setTelegramChatEnabled, getTelegramVault, createTelegramVault, deleteTelegramVault,
@@ -30,8 +30,6 @@ import type { UiDeps } from './ui.js';
 import { StatsService, holdingsVia } from '../stats/service.js';
 import { publicStats } from '../stats/compute.js';
 import { renderStatsPage } from '../stats/page.js';
-import { IconStore } from './icons.js';
-import path from 'node:path';
 
 export const TELEGRAM_WEBHOOK_PATH = '/telegram/webhook';
 const MAX_BODY_BYTES = 1_000_000;
@@ -77,6 +75,13 @@ export async function initTelegram(): Promise<void> {
       closing: closingTelegramOrders,
       update: updateTelegramOrder,
       vaultFor: userVault,
+      // Same display currency as the screens (Settings 💱): fiat when chosen, sats alongside.
+      money: async uid => {
+        const raw = getUserSettings(uid).currency;
+        const code = isCurrency(raw) ? raw : 'BCH';
+        const rate = code === 'BCH' ? null : await rateFeed.rate(code).catch(() => null);
+        return makeMoney(code, rate, { testnet: vaultConfig?.network !== 'mainnet' });
+      },
       notify: async (chatId, text) => {
         if (dry) console.log(`[telegram] DRY RUN order notice to ${chatId}: ${text}`);
         else await sendMessage(chatId, text);
@@ -105,12 +110,6 @@ const tokenBook: TokenBook = (() => {
 })();
 
 const market = vaultConfig ? new Market({ network: vaultConfig.network, electrumHost: vaultConfig.electrumHost, extraPools: process.env.VAULT_EXTRA_POOLS }) : null;
-// Token icons: our own copies of the reviewed tokens' icons, next to the DB (the volume).
-const icons = new IconStore(
-  path.join(path.dirname(path.resolve(process.env.BOT_DB_PATH ?? process.env.MINTY_DB_PATH ?? 'db/minty-telegram.db')), 'icons'),
-  process.env.MINTY_PUBLIC_BASE_URL,
-);
-
 // Keep the reviewed tokens warm: pool lists (cached 5 min) and metadata
 // (decimals, icon), so their dashboards skip the cold lookup (~1 s each on
 // mainnet). One token at a time, every 4 min. Coins are still read fresh per screen.
@@ -118,8 +117,7 @@ if (market) {
   const warm = async () => {
     for (const t of tokenBook.list) {
       await market.pools(t.category).catch(() => undefined);
-      const meta = await market.meta(t.category).catch(() => null);
-      if (meta) await icons.ensure(t.category, meta.icon);
+      await market.meta(t.category).catch(() => undefined);
     }
   };
   setTimeout(() => { void warm(); }, 5_000).unref();
@@ -176,7 +174,6 @@ const tradeDeps: TradeDeps | null = market && vaultService ? {
   quote,
   tokenInfo: c => market.tokenInfo(c),
   tokenMeta: c => market.meta(c),
-  iconFor: (c, own) => icons.urlFor(c, own),
   vaultCoins: async v => {
     const lock = cashAddressToLockingBytecode(vaultService!.addresses(v).address);
     if (typeof lock === 'string') throw new Error(lock);
@@ -337,15 +334,4 @@ export async function handleTelegramWebhook(req: IncomingMessage, res: ServerRes
   handleUpdate(update, deps(b)).catch(err => {
     console.error(`[telegram] Failed to handle update ${update.update_id}: ${err instanceof Error ? err.message : err}`);
   });
-}
-
-/** GET /icons/<category>.<ext>: our stored copy of a reviewed token's icon. Returns false if not an icon route. */
-export function handleIconRequest(pathname: string, res: ServerResponse): boolean {
-  const m = /^\/icons\/([^/]+)$/.exec(pathname);
-  if (!m) return false;
-  const f = icons.serve(m[1]);
-  if (!f) { res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('not found'); return true; }
-  res.writeHead(200, { 'Content-Type': f.type, 'Cache-Control': 'public, max-age=86400', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'" });
-  res.end(f.body);
-  return true;
 }

@@ -29,7 +29,7 @@ export interface NetInfo {
 
 const NETS: Record<Network, NetInfo> = {
   chipnet: { network: 'chipnet', prefix: 'bchtest', unit: 'tBCH', explorerTx: 'https://chipnet.chaingraph.cash/tx/', addrNoun: 'chipnet', testCoins: true },
-  mainnet: { network: 'mainnet', prefix: 'bitcoincash', unit: 'BCH', explorerTx: 'https://explorer.bitcoinunlimited.info/tx/', addrNoun: 'BCH', testCoins: false },
+  mainnet: { network: 'mainnet', prefix: 'bitcoincash', unit: 'BCH', explorerTx: 'https://bchexplorer.cash/tx/', addrNoun: 'BCH', testCoins: false },
 };
 
 export function netInfo(n: Network): NetInfo { return NETS[n]; }

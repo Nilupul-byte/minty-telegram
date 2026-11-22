@@ -7,7 +7,7 @@
 // Serves GET /health, GET /stats (+ /stats.json) and POST /telegram/webhook.
 import 'dotenv/config';
 import { createServer } from 'node:http';
-import { handleIconRequest, handleStatsRequest, handleTelegramWebhook, initTelegram, telegramEnabled, TELEGRAM_WEBHOOK_PATH } from './telegram/index.js';
+import { handleStatsRequest, handleTelegramWebhook, initTelegram, telegramEnabled, TELEGRAM_WEBHOOK_PATH } from './telegram/index.js';
 
 const PORT = Number(process.env.PORT ?? 3000);
 
@@ -26,7 +26,6 @@ const server = createServer((req, res) => {
     void handleStatsRequest(pathname, res);
     return;
   }
-  if (req.method === 'GET' && pathname?.startsWith('/icons/') && handleIconRequest(pathname, res)) return;
   if (req.method === 'GET' && pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true, service: 'minty-telegram' }));

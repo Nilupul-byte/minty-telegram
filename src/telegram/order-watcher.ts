@@ -8,7 +8,10 @@
 //    open with a note; anything else fails the order and tells the user.
 import type { TelegramOrderRow } from '../db/index.js';
 import type { TradeResult } from '../signer/policy.js';
-import { orderLine, tradeDoneText, triggered, type TradeDeps, type UserVault } from './trade-commands.js';
+import { orderLine, triggered, type TradeDeps, type UserVault } from './trade-commands.js';
+import { fmtBch, fmtPrice, fmtTokens, perWholeToken } from './trade-parse.js';
+import { net } from '../network.js';
+import type { Money } from './fiat.js';
 import type { OrderCoin } from '../signer/orders.js';
 
 // 'budget': the on-chain window resets, so the order waits instead of failing.
@@ -34,6 +37,24 @@ export interface WatcherDeps extends Pick<TradeDeps, 'tokens' | 'price' | 'quote
   now?: () => number;
   /** Consecutive triggered ticks before a trading order fires (default 2; 1 = immediately). */
   confirmTicks?: number;
+  /** The user's display currency (prices / amounts in notices); BCH when absent. */
+  money?(userId: number): Promise<Money>;
+}
+
+/**
+ * The fill notice. Buys: the tokens received for the BCH the order locked. Sells:
+ * the BCH that actually reached the wallet (after Minty's fee and the network fee).
+ */
+export function orderFilledText(o: TelegramOrderRow, r: Extract<TradeResult, { ok: true }>, name: string, dec: number, m?: Money): string {
+  const px = (raw: number) => (m ? m.px(perWholeToken(raw, dec)) : `${fmtPrice(perWholeToken(raw, dec))} sats`);
+  const amt = (sats: bigint) => `${fmtBch(sats)}${m ? m.approx(sats) : ''}`;
+  const kind = o.kind === 'tp' ? 'take-profit' : 'limit buy';
+  const what = r.side === 'buy'
+    ? `Bought ${fmtTokens(BigInt(r.tokens), dec)} ${name} with the ${amt(BigInt(o.amount))} the order locked.`
+    : `Sold ${fmtTokens(BigInt(r.tokens), dec)} ${name}: ${amt(BigInt(r.vaultSatsDelta))} went to your wallet, after fees.`;
+  const fees = `Fees: Minty ${r.platformFee ?? '0'} sats${r.side === 'buy' ? ' (paid when placed)' : ''}, network ${r.minerFee} sats${r.protocolFee && r.protocolFee !== '0' ? `, DEX ${r.protocolFee} sats` : ''}.`;
+  const price = r.priceBefore > 0 && r.priceAfter > 0 ? `\nPrice per ${name}: ${px(r.priceBefore)} -> ${px(r.priceAfter)}${r.venues?.length ? ` via ${r.venues.join(' + ')}` : ''}.` : '';
+  return `✅ Order #${o.num} filled on-chain (${kind} ${name}).\n${what}${price}\n${fees}\n${net().explorerTx}${r.txid}${m ? m.note().replace(/<\/?i>/g, '') : ''}`;
 }
 
 const coinsOf = (o: TelegramOrderRow): OrderCoin[] => { try { return o.onchain ? JSON.parse(o.onchain) as OrderCoin[] : []; } catch { return []; } };
@@ -109,7 +130,8 @@ export async function runOrderTick(d: WatcherDeps): Promise<{ checked: number; f
       filled++;
       prices.delete(o.category);
       const dec = await decOfOrder(d, o.category);
-      for (const r of results) if (r.ok) await d.notify(o.chat_id, `Order #${o.num} filled on-chain (${o.kind} ${tokenName(d, o.category)}). ${tradeDoneText(d.tokens, r, dec)}`).catch(() => undefined);
+      const m = await d.money?.(o.user_id).catch(() => undefined);
+      for (const r of results) if (r.ok) await d.notify(o.chat_id, orderFilledText(o, r, tokenName(d, o.category), dec, m)).catch(() => undefined);
     }
     if (left.length === 0) {
       armed.delete(o.id);

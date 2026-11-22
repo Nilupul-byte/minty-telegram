@@ -19,7 +19,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { SignatureTemplate, type Utxo } from 'cashscript';
 import { binToHex, cashAddressToLockingBytecode, decodeTransaction, encodeCashAddress, hash160, hexToBin } from '@bitauth/libauth';
 import { allowlistRoot, DEFAULT_MAX_WITHDRAW_FEE } from '../vault/vendor/allowlist.js';
-import { poolLabel, poolLock, type Pool } from '../vault/vendor/pools.js';
+import { poolLabel, poolLock, spotPrice, type Pool } from '../vault/vendor/pools.js';
 import { bestRoute } from '../vault/vendor/router.js';
 import { buildGenesis, buildMerge, buildTrade, buildWithdrawAmount, walletContracts, paramsToJson, TOKEN_COIN_SATS, type WalletParams, type WithdrawWhat } from '../vault/vendor/wallet.js';
 import { parseWallet } from '../vault/wallet-record.js';
@@ -580,6 +580,11 @@ async function fillOrder(r: OrderRefRequest): Promise<TradeResult> {
       { vout: f.walletOutput.vout, lock: order.walletLockingBytecode, satoshis: f.walletOutput.satoshis, token: f.walletOutput.token },
     ]);
   }
+  // Prices per raw unit (the bot shows them per whole token): best pool before, worst pool after.
+  const before = route.legs.map(l => spotPrice(l.pool.utxo.satoshis, l.pool.utxo.token!.amount));
+  const after = typeof decoded !== 'string' ? route.legs.map((_, i) => spotPrice(decoded.outputs[i].valueSatoshis, decoded.outputs[i].token!.amount)) : before;
+  const priceBefore = order.side === 'buy' ? Math.min(...before) : Math.max(...before);
+  const priceAfter = order.side === 'buy' ? Math.max(...after) : Math.min(...after);
   // PnL: the wallet's BCH change over the order's life = what came back now minus what left at placement.
   const placed = ledger.read(0).find(e => e.type === 'order' && e.action === 'place' && e.orderTxid === coin.txid && e.orderVout === coin.vout) as Extract<ReturnType<Ledger['read']>[number], { type: 'order' }> | undefined;
   const leftAtPlace = order.side === 'buy' ? BigInt(placed?.sats ?? coin.satoshis.toString()) : 0n;
@@ -592,7 +597,7 @@ async function fillOrder(r: OrderRefRequest): Promise<TradeResult> {
   });
   ledger.append({ type: 'order', at: Date.now(), wallet: fundAddress, action: 'fill', side: order.side, category: order.category, txid, orderTxid: coin.txid, orderVout: coin.vout, minOut: order.minOut.toString(), tokens: f.tokens.toString(), sats: f.sats.toString(), minerFee: f.minerFee.toString(), platformFee: f.platformFee.toString() });
   console.log(`[signer] order filled: ${order.side} ${order.category.slice(0, 8)} -> ${f.out} (${txid})`);
-  return { ok: true, txid, side: order.side, category: order.category, tokens: f.tokens.toString(), sats: f.sats.toString(), minerFee: f.minerFee.toString(), vaultSatsDelta: vaultSatsDelta.toString(), priceBefore: 0, priceAfter: 0, platformFee: f.platformFee.toString(), protocolFee: f.protocolFee.toString(), venues, txids: [txid] };
+  return { ok: true, txid, side: order.side, category: order.category, tokens: f.tokens.toString(), sats: f.sats.toString(), minerFee: f.minerFee.toString(), vaultSatsDelta: vaultSatsDelta.toString(), priceBefore, priceAfter, platformFee: f.platformFee.toString(), protocolFee: f.protocolFee.toString(), venues, txids: [txid] };
 }
 
 async function cancelOrder(r: OrderRefRequest): Promise<OrderCloseResult> {

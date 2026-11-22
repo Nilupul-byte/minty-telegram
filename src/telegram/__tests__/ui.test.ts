@@ -223,17 +223,16 @@ describe('token dashboard', () => {
     expect(rows.flat().some(b => b.text.startsWith('🔴'))).toBe(false); // nothing held, no sell row
   });
 
-  it('a token with decimals shows whole tokens and per-token prices, with its icon above the card', async () => {
+  it('a token with decimals shows whole tokens and per-token prices', async () => {
     const w = await withWallet();
     w.d.trade.tokenMeta = async () => ({ decimals: 2, icon: 'https://meta.example.com/i.webp' });
-    w.d.trade.iconFor = (_c, own) => own;
     const stateCategory = JSON.parse(w.wallets[0].params_json).stateCategory as string;
     w.balances.set(stateCategory, { sats: 1_000_000n, tokens: [{ category: TEST, amount: 3_127_653n, nft: false }] });
     await say(w.d, TEST);
-    const panel = w.sent.at(-1)! as { html: string; preview?: string };
+    const panel = w.sent.at(-1)!;
     expect(panel.html).toContain('<b>31,276.53</b>');
     expect(panel.html).toContain('Price: <b>500 sats</b>'); // 5 sats per raw unit = 500 per whole token
-    expect(panel.preview).toBe('https://meta.example.com/i.webp');
+    expect(panel.html.startsWith('🪙 ')).toBe(true); // no custom emoji for TEST: a plain coin
   });
 
   it('answering a question deletes it, clearing the grey input hint', async () => {

@@ -26,12 +26,13 @@ import type { TradeRequest } from '../signer/policy.js';
 import { CUSTOM_CHOICES, DEFAULT_GUARDRAILS, WALLET_NOUN, validateGuardrails, type Guardrails } from '../vault/presets.js';
 import { fmtInt, fmtPrice, fmtTokens, parseBchAmount, parsePercent, parseTokenAmount, perWholeToken, SATS_PER_BCH } from './trade-parse.js';
 import { net } from '../network.js';
+import tokenEmojiMap from './token-emoji.json' with { type: 'json' };
 
 // ---------- deps ----------
 
 export interface UiIo {
-  send(chatId: number, html: string, o?: { keyboard?: InlineKeyboard; forceReply?: { placeholder: string }; preview?: string | null }): Promise<{ message_id: number }>;
-  edit(chatId: number, messageId: number, html: string, o?: { keyboard?: InlineKeyboard; preview?: string | null }): Promise<void>;
+  send(chatId: number, html: string, o?: { keyboard?: InlineKeyboard; forceReply?: { placeholder: string } }): Promise<{ message_id: number }>;
+  edit(chatId: number, messageId: number, html: string, o?: { keyboard?: InlineKeyboard }): Promise<void>;
   answer(callbackId: string, text?: string, alert?: boolean): Promise<void>;
   sendDocument(chatId: number, filename: string, content: string, caption: string): Promise<void>;
   /** Delete a message (🗑, and replacing a dashboard after a trade). */
@@ -135,6 +136,15 @@ const SLIPPAGES = [100, 200, 500, 1000];
 const U = () => net().unit;
 const PFX = () => net().prefix;
 const EXPLORER = () => net().explorerTx;
+/**
+ * A token's custom emoji (its icon, from scripts/token-emoji.ts) or a plain 🪙.
+ * Telegram shows the emoji inline, icon-sized; bots may send custom emoji since Bot API 9.4.
+ */
+export function tokenEmoji(category: string, map: Record<string, Record<string, string>> = tokenEmojiMap as Record<string, Record<string, string>>): string {
+  const id = map[net().network]?.[category];
+  return id && /^\d{1,25}$/.test(id) ? `<tg-emoji emoji-id="${id}">🪙</tg-emoji>` : '🪙';
+}
+
 /** Display decimals of a token (published metadata; 0 = raw units when unknown). Cached by the market. */
 async function decOf(d: UiDeps, category: string): Promise<number> {
   return (await d.trade.tokenMeta?.(category).catch(() => null))?.decimals ?? 0;
@@ -208,7 +218,7 @@ function resolveAnyToken(d: UiDeps, input: string): string | null {
   return null;
 }
 
-interface Screen { html: string; keyboard?: InlineKeyboard; /** Image preview above the text (token icon). */ preview?: string | null }
+interface Screen { html: string; keyboard?: InlineKeyboard }
 
 const menuRow = (back?: { text: string; data: string }) => [...(back ? [btn(back.text, back.data)] : []), btn('⌂ Menu', 'h')];
 
@@ -303,7 +313,7 @@ async function pnlScreen(d: UiDeps, userId: number, walletId?: number): Promise<
       const held = t.heldTokens > 0n
         ? `\n   holding ${fmtTokens(t.heldTokens, decs.get(t.category) ?? 0)} · cost ${bchShort(t.costSats)} · worth ${t.valueSats !== null ? bchShort(t.valueSats) : '?'} ${U()}`
         : '\n   closed';
-      return `${mark(tp)} <b>${esc(tokenLabel(d, t.category))}</b> ${sgn(tp)} ${U()}${held}${t.realizedSats !== 0n ? ` · realized ${sgn(t.realizedSats)}` : ''}`;
+      return `${mark(tp)} ${tokenEmoji(t.category)} <b>${esc(tokenLabel(d, t.category))}</b> ${sgn(tp)} ${U()}${held}${t.realizedSats !== 0n ? ` · realized ${sgn(t.realizedSats)}` : ''}`;
     });
   const html = [
     `📈 <b>PnL · ${esc(w.label)}</b>`,
@@ -330,7 +340,7 @@ async function positionsScreen(d: UiDeps, userId: number, forSell = false): Prom
     const [p, dec] = await Promise.all([d.trade.price(c).catch(() => null), decOf(d, c)]);
     const held = heldOf(b, c);
     const value = p ? BigInt(Math.floor(Number(held) * p.price)) : null;
-    return `• <b>${esc(tokenLabel(d, c))}</b>: ${fmtTokens(held, dec)}${value !== null ? ` ≈ ${bchShort(value)} ${U()}${m.approx(value)}` : ''}`;
+    return `${tokenEmoji(c)} <b>${esc(tokenLabel(d, c))}</b>: ${fmtTokens(held, dec)}${value !== null ? ` ≈ ${bchShort(value)} ${U()}${m.approx(value)}` : ''}`;
   }));
   const kb: InlineKeyboard = s.positions.map((c, i) => [btn(`${forSell ? '🔴 Sell ' : ''}${tokenLabel(d, c)}`, `p:${i}`)]);
   kb.push(menuRow());
@@ -358,7 +368,7 @@ async function tokenScreen(d: UiDeps, userId: number): Promise<Screen> {
   const liquidity = (indexed ? info!.liquiditySats : p.pool.utxo.satoshis) * 2n;
 
   // Card: header
-  let html = `🪙 <b>${esc(name)}</b>${info?.name && info.symbol && info.name !== info.symbol ? ` | ${esc(info.name)}` : ''} / <b>${U()}</b>\n<code>${category}</code>`;
+  let html = `${tokenEmoji(category)} <b>${esc(name)}</b>${info?.name && info.symbol && info.name !== info.symbol ? ` | ${esc(info.name)}` : ''} / <b>${U()}</b>\n<code>${category}</code>`;
 
   // Pool Info
   html += `\n\n<b>Pool Info</b>`;
@@ -383,12 +393,10 @@ async function tokenScreen(d: UiDeps, userId: number): Promise<Screen> {
     : `\n⚠️ Not on Minty's reviewed list: names can be copied, check the id`;
   if (liquidity < 1_000_000n) html += `\n⚠️ Thin liquidity: small trades move the price a lot`;
 
-  // Token icon as a small preview above the card (Telegram fetches it, not us).
-  const preview = d.trade.iconFor ? d.trade.iconFor(category, meta?.icon ?? null) : null;
   const kb: InlineKeyboard = [];
   if (!w) {
     kb.push([btn(`➕ Create ${WALLET_NOUN}`, 'w:n', 'success')], navRow());
-    return { html: `${html}\n\nCreate a ${WALLET_NOUN} to trade.`, keyboard: kb, preview };
+    return { html: `${html}\n\nCreate a ${WALLET_NOUN} to trade.`, keyboard: kb };
   }
   const v = walletVault(d, w);
   // Balance and coins in parallel (each is a chain read).
@@ -420,7 +428,7 @@ async function tokenScreen(d: UiDeps, userId: number): Promise<Screen> {
   kb.push([btn(`💼 ${w.label}${wallets.length > 1 ? ' ⇄' : ''}`, wallets.length > 1 ? 't:wc' : 'w'), btn('⏰ Orders', 'o'), btn('🔔 Alert', 'l:k:alert')]);
   kb.push([btn('🎯 Limit / TP / SL', 'l')]);
   kb.push(navRow());
-  return { html, keyboard: kb, preview };
+  return { html, keyboard: kb };
 }
 
 async function limitScreen(d: UiDeps, userId: number): Promise<Screen> {
@@ -586,18 +594,23 @@ function settingsScreen(d: UiDeps, userId: number): Screen {
 async function render(d: UiDeps, userId: number, chatId: number, screen: Screen, messageId?: number) {
   const s = session(userId);
   if (messageId) {
-    await d.io.edit(chatId, messageId, screen.html, { keyboard: screen.keyboard, preview: screen.preview });
+    await d.io.edit(chatId, messageId, screen.html, { keyboard: screen.keyboard });
     s.panel = { chatId, messageId };
   } else {
-    const m = await d.io.send(chatId, screen.html, { keyboard: screen.keyboard, preview: screen.preview });
+    const m = await d.io.send(chatId, screen.html, { keyboard: screen.keyboard });
     s.panel = { chatId, messageId: m.message_id };
   }
 }
 
-async function prompt(d: UiDeps, userId: number, chatId: number, kind: PendingKind, text: string, placeholder: string) {
+/**
+ * Asks for a typed answer. `_example` is kept for call sites but no longer sent as
+ * Telegram's grey input hint: clients keep showing that hint after the answer
+ * (seen live 2026-11-21, even with the question deleted). The question text has the example.
+ */
+async function prompt(d: UiDeps, userId: number, chatId: number, kind: PendingKind, text: string, _example: string) {
   const s = session(userId);
   s.pending = { kind, expires: (d.now?.() ?? Date.now()) + PENDING_MS };
-  const m = await d.io.send(chatId, text, { forceReply: { placeholder } });
+  const m = await d.io.send(chatId, text, { forceReply: { placeholder: '' } });
   if (s.pending?.kind === kind) s.pending.promptId = m.message_id;
 }
 

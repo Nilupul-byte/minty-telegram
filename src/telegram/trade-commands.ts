@@ -63,8 +63,6 @@ export interface TradeDeps {
   tokenInfo?(category: string): Promise<TokenInfo | null>;
   /** Display decimals + icon (published token metadata; decimals 0 when unknown). */
   tokenMeta?(category: string): Promise<TokenMeta>;
-  /** Icon to show for a token: our stored copy (reviewed tokens) or its own https icon; null = none. */
-  iconFor?(category: string, ownIcon: string | null): string | null;
   vaultCoins(v: UserVault): Promise<ChainCoin[]>;
   signer: SignerClient | null;
   orders: {

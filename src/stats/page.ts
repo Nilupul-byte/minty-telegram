@@ -66,7 +66,7 @@ function barChart(id: string, days: string[], a: number[], b: number[] | null, f
 
 export function renderStatsPage(p: Pub | null, opts: { network: 'chipnet' | 'mainnet'; botUsername?: string; blockHeight?: number | null; explorerTx?: string }): string {
   const unit = opts.network === 'chipnet' ? 'tBCH' : 'BCH';
-  const explorer = opts.explorerTx ?? (opts.network === 'chipnet' ? 'https://chipnet.chaingraph.cash/tx/' : 'https://explorer.bitcoinunlimited.info/tx/');
+  const explorer = opts.explorerTx ?? (opts.network === 'chipnet' ? 'https://chipnet.chaingraph.cash/tx/' : 'https://bchexplorer.cash/tx/');
   const tg = opts.botUsername ? `https://t.me/${opts.botUsername}` : null;
   const all = p?.periods?.all;
   const since = p?.since ? new Date(p.since).toLocaleDateString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' }) : null;

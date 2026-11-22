@@ -110,14 +110,11 @@ export interface PanelOptions {
   keyboard?: InlineKeyboard;
   /** Ask the user to type a reply (custom amount, address...). */
   forceReply?: { placeholder: string };
-  /** Image URL shown as a small preview above the text (token icon). */
-  preview?: string | null;
 }
 
-const previewOptions = (o: PanelOptions) => (o.preview ? { url: o.preview, prefer_small_media: true, show_above_text: true } : { is_disabled: true });
-
 function replyMarkup(o: PanelOptions, plain = false) {
-  if (o.forceReply) return { force_reply: true, input_field_placeholder: o.forceReply.placeholder.slice(0, 64) };
+  // No grey hint by default: Telegram clients keep showing it after the answer. Questions carry their own example.
+  if (o.forceReply) return { force_reply: true, ...(o.forceReply.placeholder ? { input_field_placeholder: o.forceReply.placeholder.slice(0, 64) } : {}) };
   if (o.keyboard) return { inline_keyboard: plain ? o.keyboard.map(r => r.map(({ style: _s, ...b }) => b)) : o.keyboard };
   return undefined;
 }
@@ -134,7 +131,7 @@ export async function sendPanel(chatId: number, html: string, o: PanelOptions = 
       chat_id: chatId,
       text: truncateForTelegram(html),
       parse_mode: 'HTML',
-      link_preview_options: previewOptions(o),
+      link_preview_options: { is_disabled: true },
       ...(markup ? { reply_markup: markup } : {}),
     });
   };
@@ -156,7 +153,7 @@ export async function editPanel(chatId: number, messageId: number, html: string,
       message_id: messageId,
       text: truncateForTelegram(html),
       parse_mode: 'HTML',
-      link_preview_options: previewOptions(o),
+      link_preview_options: { is_disabled: true },
       ...(markup ? { reply_markup: markup } : {}),
     });
   };
