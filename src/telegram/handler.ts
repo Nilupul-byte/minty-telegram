@@ -10,7 +10,7 @@ import {
 import type { TelegramContextLine } from '../minty/answer-client.js';
 import { handleVaultCommand, VAULT_COMMANDS, VAULT_TEXT, type VaultOps, type VaultStore } from './vault-commands.js';
 import { handleTradeCommand, TRADE_COMMANDS, type TradeDeps, type UserVault } from './trade-commands.js';
-import { handleUiCallback, handleUiCommand, handleUiText, type UiDeps } from './ui.js';
+import { ackTapEarly, handleUiCallback, handleUiCommand, handleUiText, type UiDeps } from './ui.js';
 
 export interface HandlerDeps {
   bot: BotIdentity;
@@ -228,6 +228,7 @@ export async function handleUpdate(update: TgUpdate, deps: HandlerDeps): Promise
     if (!deps.store.markUpdateSeen(update.update_id)) return;
     if (!deps.ui) return;
     const ui = deps.ui;
+    ackTapEarly(ui, q); // stop the button spinner now for plain navigation taps
     return enqueueForUser(q.from.id, () => handleUiCallback(ui, q).catch(async err => {
       console.error(`[telegram] button ${q.data} failed for user ${q.from.id}:`, err);
       await ui.io.answer(q.id, 'Something went wrong, try again.', true).catch(() => undefined);

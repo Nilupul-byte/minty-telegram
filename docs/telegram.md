@@ -73,6 +73,15 @@ One process = one network. `src/network.ts` holds the gate and the labels:
 - Token icons are **Telegram custom emoji** (inline, icon-sized, `<tg-emoji>`; bots may send them since Bot API 9.4). `scripts/token-emoji.ts` turns the reviewed tokens' BCMR icons (https or ipfs:// via public gateways, raster only, max 4 MB) into 100x100 PNGs in the set `minty_tokens_by_<bot>` owned by the operator's Telegram account, and writes the ids to `src/telegram/token-emoji.json` (per network, committed). Tokens without one show 🪙. Re-run it when the list changes: `npm i --no-save sharp@0.35.5 && DOTENV_CONFIG_PATH=.env.mainnet npx tsx scripts/token-emoji.ts --owner <telegram id>` (sharp is deliberately not a project dependency, so it never ships in the deploy).
 - The 12 reviewed tokens' pool lists and metadata are refreshed every 4 min in the background, so their panels open without the cold lookup.
 
+## Speed (shared pool reads)
+
+Prices come from every pool of a token, one Electrum read per pool (~0.2 s per round trip from Railway EU). The 12-token Buy list was ~340 reads: 15-40 s on mainnet, and because a user's taps run one after another, later taps waited minutes. Now:
+
+- The bot's `Market` reuses a pool read for 15 s and shares in-flight reads (Buy list, panels, auto-refresh, order watcher). Pool coins are read 24 at a time.
+- Lists (Buy list, holdings, `/tokens`) take a cached read up to 10 min old and refresh it in the background; the warm loop re-reads the reviewed tokens every 2 min.
+- Anything that becomes a trade or an order (`marketTrade`, `createOrder`, `/buy`, `/sell`, `/limit`, `/dip`, `/tp`) reads the chain fresh. The signer's `Market` never caches and re-reads before signing, as before.
+- Navigation taps are acknowledged as soon as they arrive (`ackTapEarly`), so the button spinner stops before the screen is built. The token panel's auto-refresh skips a tick while the previous one is still running.
+
 ## Going live
 
 1. BotFather: create the bot, `/setprivacy` → Disable (needed for @mentions, see above), `/setjoingroups` as wanted.

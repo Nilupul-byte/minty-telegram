@@ -109,10 +109,11 @@ const tokenBook: TokenBook = (() => {
   return { list: (vaultConfig?.allowlist ?? []).map(c => ({ category: c, name: names.get(c) ?? null })) };
 })();
 
-const market = vaultConfig ? new Market({ network: vaultConfig.network, electrumHost: vaultConfig.electrumHost, extraPools: process.env.VAULT_EXTRA_POOLS }) : null;
-// Keep the reviewed tokens warm: pool lists (cached 5 min) and metadata
-// (decimals, icon), so their dashboards skip the cold lookup (~1 s each on
-// mainnet). One token at a time, every 4 min. Coins are still read fresh per screen.
+const market = vaultConfig ? new Market({ network: vaultConfig.network, electrumHost: vaultConfig.electrumHost, extraPools: process.env.VAULT_EXTRA_POOLS, poolCacheMs: 15_000 }) : null;
+// Keep the reviewed tokens warm: pool lists (cached 5 min), pool reads (so the
+// Buy list never waits on ~340 chain reads: 15-40 s on mainnet) and metadata
+// (decimals, icon). One token at a time, every 2 min. Trades and orders still
+// read the chain fresh.
 if (market) {
   const warm = async () => {
     for (const t of tokenBook.list) {
@@ -121,7 +122,7 @@ if (market) {
     }
   };
   setTimeout(() => { void warm(); }, 5_000).unref();
-  setInterval(() => { void warm(); }, 4 * 60_000).unref();
+  setInterval(() => { void warm(); }, 2 * 60_000).unref();
 }
 const signer = signerFromEnv();
 // Q&A is answered by Minty's backend (persona lives in the Minty repo).
@@ -170,7 +171,7 @@ function userVault(userId: number, walletId?: number | null): UserVault | null {
 
 const tradeDeps: TradeDeps | null = market && vaultService ? {
   tokens: tokenBook,
-  price: c => market.price(c),
+  price: (c, mode) => market.price(c, mode),
   quote,
   tokenInfo: c => market.tokenInfo(c),
   tokenMeta: c => market.meta(c),

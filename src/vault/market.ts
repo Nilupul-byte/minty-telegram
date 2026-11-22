@@ -93,9 +93,12 @@ export class Market {
   readonly provider: ElectrumNetworkProvider;
   private extra: ExtraPool[];
   private network: Network;
+  /** How long a pool read may be reused (ms). 0 = always read fresh (the signer). */
+  private poolCacheMs: number;
 
-  constructor(opts: { network: Network; electrumHost?: string; extraPools?: string; provider?: ElectrumNetworkProvider }) {
+  constructor(opts: { network: Network; electrumHost?: string; extraPools?: string; provider?: ElectrumNetworkProvider; poolCacheMs?: number }) {
     this.network = opts.network;
+    this.poolCacheMs = opts.poolCacheMs ?? 0;
     this.provider = opts.provider ?? new SteadyElectrumProvider(opts.network, opts.electrumHost);
     this.extra = parseExtraPools(opts.extraPools);
   }
@@ -177,12 +180,52 @@ export class Market {
     return scripts;
   }
 
-  /** Every live pool coin for a token (Cauldron + Guanaco), read from the chain, deepest first. */
-  async pools(category: string): Promise<Pool[]> {
+  // Pool reads, shared (bot only, poolCacheMs > 0): a popular token has dozens
+  // of pools, one Electrum read each (~0.2 s per round trip from Railway), and
+  // the Buy list, panels, auto-refresh and order watcher all want them. Reads
+  // within poolCacheMs reuse the last result, and callers asking at the same
+  // time share one read. Display and bot quotes only: the signer keeps 0 and
+  // re-reads the chain before every trade.
+  private poolCache = new Map<string, { at: number; pools: Pool[] }>();
+  private poolInflight = new Map<string, Promise<Pool[]>>();
+  static POOL_READ_CONCURRENCY = 24;
+
+  /** Every live pool coin for a token (Cauldron + Guanaco), deepest first. `maxAgeMs` 0 forces a fresh chain read. */
+  async pools(category: string, maxAgeMs = this.poolCacheMs): Promise<Pool[]> {
+    if (maxAgeMs > 0) {
+      const hit = this.poolCache.get(category);
+      if (hit && Date.now() - hit.at <= maxAgeMs) return hit.pools;
+      const running = this.poolInflight.get(category);
+      if (running) return running;
+    }
+    const read = this.readPools(category).finally(() => { if (this.poolInflight.get(category) === read) this.poolInflight.delete(category); });
+    if (this.poolCacheMs > 0) {
+      this.poolInflight.set(category, read);
+      void read.then(pools => this.poolCache.set(category, { at: Date.now(), pools }), () => undefined);
+    }
+    return read;
+  }
+
+  /**
+   * Pools for display lists (Buy list, holdings): any cached read up to
+   * `staleMs` old comes back at once (refreshed in the background when older
+   * than poolCacheMs); only a token never read waits for the chain.
+   */
+  async poolsForDisplay(category: string, staleMs = 10 * 60_000): Promise<Pool[]> {
+    const hit = this.poolCache.get(category);
+    if (hit && Date.now() - hit.at <= staleMs) {
+      if (Date.now() - hit.at > this.poolCacheMs) void this.pools(category).catch(() => undefined);
+      return hit.pools;
+    }
+    return this.pools(category);
+  }
+
+  private async readPools(category: string): Promise<Pool[]> {
     const scripts = await this.poolScripts(category);
     const out: Pool[] = [];
-    for (let i = 0; i < scripts.length; i += 8) {
-      await Promise.all(scripts.slice(i, i + 8).map(async s => {
+    const n = Market.POOL_READ_CONCURRENCY;
+    for (let i = 0; i < scripts.length; i += n) {
+      await Promise.all(scripts.slice(i, i + n).map(async s => {
         for (const c of await this.coinsAt(s.lockingBytecode)) {
           if (c.token?.category !== category || c.token.nft) continue;
           out.push({ ownerPkh: s.ownerPkh, redeemScript: s.redeemScript, utxo: { txid: c.txid, vout: c.vout, satoshis: c.satoshis, token: c.token } });
@@ -273,9 +316,13 @@ export class Market {
     return info;
   }
 
-  /** Spot price at the deepest pool, plus every pool (for routed quotes). */
-  async price(category: string): Promise<{ price: number; pool: Pool; pools: Pool[] } | null> {
-    const pools = await this.pools(category);
+  /**
+   * Spot price at the deepest pool, plus every pool (for routed quotes).
+   * `fresh`: read the chain now (a trade's quote); `display`: a cached read up
+   * to 10 min old is fine (lists); otherwise up to poolCacheMs old.
+   */
+  async price(category: string, mode: 'fresh' | 'display' | 'normal' = 'normal'): Promise<{ price: number; pool: Pool; pools: Pool[] } | null> {
+    const pools = mode === 'fresh' ? await this.pools(category, 0) : mode === 'display' ? await this.poolsForDisplay(category) : await this.pools(category);
     if (pools.length === 0) return null;
     return { price: spotPrice(pools[0].utxo.satoshis, pools[0].utxo.token!.amount), pool: pools[0], pools };
   }

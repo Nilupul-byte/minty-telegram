@@ -55,8 +55,12 @@ export function resolveToken(book: TokenBook, input: string | undefined): { cate
 
 export interface TradeDeps {
   tokens: TokenBook;
-  /** Spot price at the deepest pool; `pools` = every pool, for routed quotes. */
-  price(category: string): Promise<{ price: number; pool: Pool; pools?: Pool[] } | null>;
+  /**
+   * Spot price at the deepest pool; `pools` = every pool, for routed quotes.
+   * Reads are shared for a few seconds; 'fresh' = read the chain now (anything
+   * that becomes a trade or an order), 'display' = an older cached read is fine (lists).
+   */
+  price(category: string, mode?: 'fresh' | 'display'): Promise<{ price: number; pool: Pool; pools?: Pool[] } | null>;
   /** Routed quote across the pools (see vault/market.ts quote()). */
   quote(pools: Pool | Pool[], side: 'buy' | 'sell', amount: bigint): { out: bigint; fee?: bigint; priceBefore: number; priceAfter: number; venue?: string; legs?: number };
   /** Optional token facts for the trade panel (indexer). */
@@ -185,7 +189,7 @@ export async function handleTradeCommand(
 
   if (ctx.command === 'tokens') {
     const lines = await Promise.all(book.list.map(async t => {
-      const [p, dec] = await Promise.all([deps.price(t.category).catch(() => null), decOf(t.category)]);
+      const [p, dec] = await Promise.all([deps.price(t.category, 'display').catch(() => null), decOf(t.category)]);
       return `${t.name ?? shortCat(t.category)}  ${p ? `${px(p.price, dec)} sats/token` : 'no pool'}  (${t.category.slice(0, 12)}…)`;
     }));
     return `Tradable tokens (${net().network}, prices from Cauldron):\n${lines.join('\n')}\n\nUse the name or the first characters of the id, e.g. /price ${book.list[0]?.name ?? book.list[0]?.category.slice(0, 6) ?? ''}`;
@@ -214,7 +218,7 @@ export async function handleTradeCommand(
   if (ctx.command === 'buy' || ctx.command === 'sell') {
     const t = resolveToken(book, a[0]);
     if ('error' in t) return t.error;
-    const [p, dec] = await Promise.all([deps.price(t.category), decOf(t.category)]);
+    const [p, dec] = await Promise.all([deps.price(t.category, 'fresh'), decOf(t.category)]);
     if (!p) return `${t.label} has no pool right now (Cauldron or Guanaco).`;
     if (ctx.command === 'buy') {
       const sats = parseBchAmount(a[1]);
@@ -278,7 +282,7 @@ Send /confirm within 2 minutes to sell.`;
     if (side !== 'buy' && side !== 'sell') return `Usage:\n/limit buy <token> <${net().unit}> <-10% | @price>\n/limit sell <token> <pct>% <+25% | @price>`;
     const t = resolveToken(book, a[1]);
     if ('error' in t) return t.error;
-    const [p, dec] = await Promise.all([deps.price(t.category), decOf(t.category)]);
+    const [p, dec] = await Promise.all([deps.price(t.category, 'fresh'), decOf(t.category)]);
     if (!p) return `${t.label} has no pool right now (Cauldron or Guanaco).`;
     // "@5.2" is sats per WHOLE token (what people see); stored per raw unit like every price.
     const typed = parseTrigger(a[3], perWholeToken(p.price, dec));
@@ -307,7 +311,7 @@ Send /confirm within 2 minutes to sell.`;
     const t = resolveToken(book, a[0]);
     if ('error' in t) return t.error;
     const levels = parseLevels(a[2]);
-    const [p, dec] = await Promise.all([deps.price(t.category), decOf(t.category)]);
+    const [p, dec] = await Promise.all([deps.price(t.category, 'fresh'), decOf(t.category)]);
     if (!p) return `${t.label} has no pool right now (Cauldron or Guanaco).`;
     const lines: string[] = [];
     if (ctx.command === 'dip') {

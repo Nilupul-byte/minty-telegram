@@ -279,7 +279,7 @@ async function homeScreen(d: UiDeps, userId: number): Promise<Screen> {
 async function buyPickScreen(d: UiDeps, userId: number): Promise<Screen> {
   const list = d.trade.tokens.list;
   const m = await moneyFor(d, userId);
-  const prices = await Promise.all(list.map(t => d.trade.price(t.category).catch(() => null)));
+  const prices = await Promise.all(list.map(t => d.trade.price(t.category, 'display').catch(() => null)));
   const kb: InlineKeyboard = [];
   list.forEach((t, i) => { if (prices[i]) kb.push([btn(`${tokenLabel(d, t.category)} · ${m.pxShort(prices[i]!.price)}`, `t:o:${i}`)]); });
   kb.push(menuRow());
@@ -337,7 +337,7 @@ async function positionsScreen(d: UiDeps, userId: number, forSell = false): Prom
   const s = session(userId);
   s.positions = b.tokens.filter(t => !t.nft).map(t => t.category);
   const rows = await Promise.all(s.positions.map(async c => {
-    const [p, dec] = await Promise.all([d.trade.price(c).catch(() => null), decOf(d, c)]);
+    const [p, dec] = await Promise.all([d.trade.price(c, 'display').catch(() => null), decOf(d, c)]);
     const held = heldOf(b, c);
     const value = p ? BigInt(Math.floor(Number(held) * p.price)) : null;
     return `${tokenEmoji(c)} <b>${esc(tokenLabel(d, c))}</b>: ${fmtTokens(held, dec)}${value !== null ? ` ≈ ${bchShort(value)} ${U()}${m.approx(value)}` : ''}`;
@@ -627,7 +627,7 @@ async function marketTrade(d: UiDeps, userId: number, side: 'buy' | 'sell', amou
   if (!d.trade.signer) return 'Trading is not switched on (no signer).';
   const v = walletVault(d, w);
   const category = s.token.category;
-  const p = await d.trade.price(category);
+  const p = await d.trade.price(category, 'fresh');
   if (!p) return 'No pool for this token right now (Cauldron or Guanaco).';
   const st = d.wallets.settings(userId);
   const slip = side === 'buy' ? st.slippage_bps : st.sell_slippage_bps;
@@ -734,7 +734,7 @@ async function createOrder(d: UiDeps, userId: number, chatId: number): Promise<s
   const w = tokenWallet(d, userId);
   if (!w) return 'No wallet.';
   if (d.trade.orders.list(userId, 'open').length >= MAX_OPEN_ORDERS) return `You have ${MAX_OPEN_ORDERS} open orders, the maximum.`;
-  const p = await d.trade.price(s.token.category);
+  const p = await d.trade.price(s.token.category, 'fresh');
   if (!p) return 'No pool for this token right now.';
   const v = walletVault(d, w);
   const L = s.limit;
@@ -791,16 +791,20 @@ function startAutoRefresh(d: UiDeps, userId: number) {
   const category = s.token?.category;
   if (!panel || !category) return;
   let ticks = 0;
+  let busy = false; // a slow read must not stack refreshes on top of each other
   const t = setInterval(() => {
+    if (busy) return;
     ticks++;
     const cur = session(userId);
     if (ticks > AUTO_REFRESH_TICKS || cur.panel?.messageId !== panel.messageId || cur.token?.category !== category || cur.pending) {
       stopAutoRefresh(userId);
       return;
     }
+    busy = true;
     tokenScreen(d, userId)
       .then(sc => d.io.edit(panel.chatId, panel.messageId, sc.html, { keyboard: sc.keyboard }))
-      .catch(() => stopAutoRefresh(userId));
+      .catch(() => stopAutoRefresh(userId))
+      .finally(() => { busy = false; });
   }, d.autoRefreshMs);
   t.unref?.();
   refreshers.set(userId, t);
@@ -816,18 +820,32 @@ export async function openTokenPanel(d: UiDeps, userId: number, chatId: number, 
 
 // ---------- entry points ----------
 
+// Taps that only open or redraw a screen (no toast, no alert) are acknowledged
+// as soon as they arrive, before they wait in the user's queue and before the
+// screen is built (chain reads): the button's spinner stops at once.
+const earlyAcked = new Set<string>();
+const QUICK_ACK = /^(h|b|s|w|noop|n(:\d{1,9})?|d(:\d{1,9})?|p(:\d{1,3})?|o|t:(o|r|bs|ss)(:\d{1,3})?|l(:(k|g|a|s)(:[a-z0-9]{1,8})?)?)$/;
+export function ackTapEarly(d: UiDeps, q: TgCallbackQuery): void {
+  if (!QUICK_ACK.test(q.data ?? '')) return;
+  earlyAcked.add(q.id);
+  setTimeout(() => earlyAcked.delete(q.id), 10 * 60_000).unref?.();
+  void d.io.answer(q.id).catch(() => undefined);
+}
+
 /** A button was tapped. */
 export async function handleUiCallback(d: UiDeps, q: TgCallbackQuery): Promise<void> {
   const userId = q.from.id;
   const msg = q.message;
   const data = q.data ?? '';
-  if (!msg || msg.chat.type !== 'private') { await d.io.answer(q.id); return; }
+  // Taps acknowledged early (ackTapEarly) are not answered twice.
+  const answer = (text?: string, al?: boolean): Promise<void> => (earlyAcked.delete(q.id) ? Promise.resolve() : d.io.answer(q.id, text, al));
+  if (!msg || msg.chat.type !== 'private') { await answer(); return; }
   const chatId = msg.chat.id;
   const mid = msg.message_id;
   const s = session(userId);
   // Callback data is attacker-controlled (a modified client can send anything):
   // cap its size, rate-limit taps, and validate every value below.
-  if (data.length > 64 || !rateOk(userId, d.now?.() ?? Date.now())) { await d.io.answer(q.id, 'Slow down a little 🙂'); return; }
+  if (data.length > 64 || !rateOk(userId, d.now?.() ?? Date.now())) { await answer('Slow down a little 🙂'); return; }
   const [a, b, c] = data.split(':');
   // Any screen other than the token dashboard stops its auto-refresh (it edits the same message).
   if (a !== 't') stopAutoRefresh(userId);
@@ -858,7 +876,7 @@ export async function handleUiCallback(d: UiDeps, q: TgCallbackQuery): Promise<v
       if (b === 'go') {
         const w = s.withdrawWalletId ? d.wallets.get(userId, s.withdrawWalletId) : null;
         if (!w) { await show(homeScreen(d, userId)); break; }
-        await d.io.answer(q.id, 'Withdrawing…');
+        await answer('Withdrawing…');
         try {
           const txids = await d.vault.withdrawAll(walletVault(d, w));
           await d.io.send(chatId, txids.length ? `✅ Sent everything in ${esc(w.label)} to <code>${esc(w.withdraw_address)}</code>\n${txids.map(t => `<a href="${EXPLORER()}${t}">View transaction</a>`).join('\n')}` : 'Nothing to withdraw.');
@@ -870,7 +888,7 @@ export async function handleUiCallback(d: UiDeps, q: TgCallbackQuery): Promise<v
         return;
       }
       if (b === 's') {
-        await d.io.answer(q.id);
+        await answer();
         await prompt(d, userId, chatId, 'withdrawSats', `How much ${U()} to withdraw? An amount (e.g. 0.005) or a % of the free BCH (e.g. 50%)`, '0.005');
         return;
       }
@@ -878,7 +896,7 @@ export async function handleUiCallback(d: UiDeps, q: TgCallbackQuery): Promise<v
         const cat = s.withdrawTokens?.[Number(c)];
         if (!cat) { await show(withdrawScreen(d, userId)); break; }
         s.withdrawCategory = cat;
-        await d.io.answer(q.id);
+        await answer();
         await prompt(d, userId, chatId, 'withdrawTokens', `How much ${tokenLabel(d, cat)} to withdraw? A number of tokens or a % (e.g. 25%)`, '25%');
         return;
       }
@@ -931,11 +949,11 @@ export async function handleUiCallback(d: UiDeps, q: TgCallbackQuery): Promise<v
       if (b === 'cc' && s.draft) { s.draft.step = 'address'; await show(newWalletScreen(d, userId)); break; }
       if (b === 'u' && s.draft) {
         const saved = d.wallets.settings(userId).withdraw_address;
-        await d.io.answer(q.id, 'Creating…');
+        await answer('Creating…');
         if (saved) await createWallet(d, userId, chatId, saved);
         return;
       }
-      if (b === 'e' && s.draft) { await d.io.answer(q.id); await prompt(d, userId, chatId, 'withdrawAddress', `Send the ${net().addrNoun} address withdrawals should always go to (${PFX()}:...)`, `${PFX()}:...`); return; }
+      if (b === 'e' && s.draft) { await answer(); await prompt(d, userId, chatId, 'withdrawAddress', `Send the ${net().addrNoun} address withdrawals should always go to (${PFX()}:...)`, `${PFX()}:...`); return; }
       await show(walletsScreen(d, userId));
       break;
     }
@@ -955,8 +973,8 @@ export async function handleUiCallback(d: UiDeps, q: TgCallbackQuery): Promise<v
       }
       if (b === 'bs') { const st = d.wallets.settings(userId); d.wallets.updateSettings(userId, { slippage_bps: cycle(SLIPPAGES, st.slippage_bps) }); }
       if (b === 'ss') { const st = d.wallets.settings(userId); d.wallets.updateSettings(userId, { sell_slippage_bps: cycle(SLIPPAGES, st.sell_slippage_bps) }); }
-      if (b === 'x') { await d.io.answer(q.id); await prompt(d, userId, chatId, 'buyAmount', `🟢 How much ${U()} to buy? (e.g. 0.002)`, '0.002'); return; }
-      if (b === 'sx') { await d.io.answer(q.id); await prompt(d, userId, chatId, 'sellPct', '🔴 What % of your holding to sell? (e.g. 33)', '33'); return; }
+      if (b === 'x') { await answer(); await prompt(d, userId, chatId, 'buyAmount', `🟢 How much ${U()} to buy? (e.g. 0.002)`, '0.002'); return; }
+      if (b === 'sx') { await answer(); await prompt(d, userId, chatId, 'sellPct', '🔴 What % of your holding to sell? (e.g. 33)', '33'); return; }
       if (b === 'q' || b === 's') {
         const side = b === 'q' ? 'buy' : 'sell';
         // Fat-finger guard: a buy moving the price > HIGH_IMPACT_PCT needs a second tap within 30 s.
@@ -967,14 +985,14 @@ export async function handleUiCallback(d: UiDeps, q: TgCallbackQuery): Promise<v
           const now = d.now?.() ?? Date.now();
           if (impact > HIGH_IMPACT_PCT && !(s.confirmBuy?.data === data && s.confirmBuy.until > now)) {
             s.confirmBuy = { data, until: now + 30_000 };
-            await d.io.answer(q.id, `⚠️ This buy moves the price ${impact.toFixed(0)}%. Tap again within 30 s to confirm.`, true);
+            await answer(`⚠️ This buy moves the price ${impact.toFixed(0)}%. Tap again within 30 s to confirm.`, true);
             return;
           }
           s.confirmBuy = undefined;
         }
         const amount = side === 'buy' ? QUICK_BUYS[Number(c)] : (/^\d{1,5}$/.test(c ?? '') && Number(c) >= 1 && Number(c) <= 10_000 ? BigInt(c) : undefined);
         if (amount === undefined) break;
-        await d.io.answer(q.id, side === 'buy' ? `🟢 Buying ${bchShort(amount)} ${U()}…` : `🔴 Selling ${Number(amount) / 100}%…`);
+        await answer(side === 'buy' ? `🟢 Buying ${bchShort(amount)} ${U()}…` : `🔴 Selling ${Number(amount) / 100}%…`);
         await tradeAndRefresh(d, userId, chatId, side, amount, mid);
         return;
       }
@@ -983,7 +1001,7 @@ export async function handleUiCallback(d: UiDeps, q: TgCallbackQuery): Promise<v
     }
     case 'del':
       stopAutoRefresh(userId);
-      await d.io.answer(q.id);
+      await answer();
       await d.io.remove?.(chatId, mid);
       return;
     case 'l': {
@@ -993,8 +1011,8 @@ export async function handleUiCallback(d: UiDeps, q: TgCallbackQuery): Promise<v
       if (b === 'g') s.limit.triggerPct = TRIGGERS[s.limit.kind][Number(c)] ?? s.limit.triggerPct;
       if (b === 'a') s.limit.amountSats = BUY_PRESETS[Number(c)] ?? s.limit.amountSats;
       if (b === 's' && ['2500', '5000', '10000'].includes(c ?? '')) s.limit.sellBps = BigInt(c);
-      if (b === 'gx') { await d.io.answer(q.id); await prompt(d, userId, chatId, 'limitTrigger', `Trigger as a % move from now (e.g. ${s.limit.kind === 'tp' || s.limit.kind === 'alert' ? '+40' : '-15'})`, s.limit.kind === 'tp' || s.limit.kind === 'alert' ? '+40' : '-15'); return; }
-      if (b === 'ax') { await d.io.answer(q.id); await prompt(d, userId, chatId, 'limitBuyAmount', `How much ${U()} to buy with? (e.g. 0.003)`, '0.003'); return; }
+      if (b === 'gx') { await answer(); await prompt(d, userId, chatId, 'limitTrigger', `Trigger as a % move from now (e.g. ${s.limit.kind === 'tp' || s.limit.kind === 'alert' ? '+40' : '-15'})`, s.limit.kind === 'tp' || s.limit.kind === 'alert' ? '+40' : '-15'); return; }
+      if (b === 'ax') { await answer(); await prompt(d, userId, chatId, 'limitBuyAmount', `How much ${U()} to buy with? (e.g. 0.003)`, '0.003'); return; }
       if (b === 'c') {
         toast = await createOrder(d, userId, chatId);
         alert = !toast.startsWith('✅');
@@ -1006,7 +1024,7 @@ export async function handleUiCallback(d: UiDeps, q: TgCallbackQuery): Promise<v
     default:
       await show(homeScreen(d, userId));
   }
-  await d.io.answer(q.id, toast, alert);
+  await answer(toast, alert);
 }
 
 /** DM text that the UI may own: answers to a prompt, or a pasted token. Returns true if handled. */
