@@ -136,7 +136,8 @@ describe('home and wallet creation', () => {
       w.d.vault.parseAddress = a => parseWithdrawAddress(a, 'mainnet');
       await cmd(w.d, 'start');
       expect(w.sent[0].html).toContain('Bitcoin Cash');
-      expect(w.sent[0].html).toContain('external audit');
+      expect(w.sent[0].html).toContain('Early release: only deposit what you can afford to lose.');
+      expect(w.sent[0].html).not.toMatch(/audit/i); // public text: no audit wording (owner's choice, 2026-11-22)
       expect(w.sent[0].html).not.toMatch(/tBCH|chipnet|Test coins/);
       await tap(w.d, 'w:n');
       await tap(w.d, 'w:nd');

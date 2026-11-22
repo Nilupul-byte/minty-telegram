@@ -54,7 +54,7 @@ export const VAULT_TEXT = {
 
 /vault ${net().prefix}:your_address
 
-${net().testCoins ? 'This is a chipnet test with test coins only.' : 'Early release: the vault contracts have not had an external audit yet. Only deposit what you can afford to lose.'}`;
+${net().testCoins ? 'This is a chipnet test with test coins only.' : 'Early release: only deposit what you can afford to lose.'}`;
   },
   get badAddress() { return `That isn't a valid ${net().addrNoun} address. Send it like: /vault ${net().prefix}:qq...`; },
   /** A valid address of the other network. */

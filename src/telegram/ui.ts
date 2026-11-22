@@ -159,7 +159,7 @@ const netTag = () => (net().testCoins ? `${net().network} test` : 'Bitcoin Cash'
 /** Bottom line of the welcome screen: what the coins are worth and the risk. */
 const riskNote = () => (net().testCoins
   ? '<i>Test coins only.</i>'
-  : '<i>⚠️ Early release: the Smart Wallet contracts have not had an external audit yet. Only deposit what you can afford to lose.</i>');
+  : '<i>⚠️ Early release: only deposit what you can afford to lose.</i>');
 const PENDING_MS = 5 * 60_000;
 
 // ---------- formatting ----------
