@@ -11,6 +11,7 @@ import type { TradeResult } from '../signer/policy.js';
 import { orderLine, triggered, type TradeDeps, type UserVault } from './trade-commands.js';
 import { fmtBch, fmtPrice, fmtTokens, perWholeToken } from './trade-parse.js';
 import { net } from '../network.js';
+import { escapeHtml } from './api.js';
 import type { Money } from './fiat.js';
 import type { OrderCoin } from '../signer/orders.js';
 
@@ -34,6 +35,8 @@ export interface WatcherDeps extends Pick<TradeDeps, 'tokens' | 'price' | 'quote
   /** The order's wallet (orders made before multi-wallet have none: use the active one). */
   vaultFor(userId: number, walletId?: number | null): UserVault | null;
   notify(chatId: number, text: string): Promise<void>;
+  /** Same, as Telegram HTML (fill notices: bold name, linked transaction). Falls back to notify. */
+  notifyHtml?(chatId: number, html: string): Promise<void>;
   now?: () => number;
   /** Consecutive triggered ticks before a trading order fires (default 2; 1 = immediately). */
   confirmTicks?: number;
@@ -42,19 +45,23 @@ export interface WatcherDeps extends Pick<TradeDeps, 'tokens' | 'price' | 'quote
 }
 
 /**
- * The fill notice. Buys: the tokens received for the BCH the order locked. Sells:
- * the BCH that actually reached the wallet (after Minty's fee and the network fee).
+ * The fill notice (HTML), kept short: what came in, the average price it
+ * filled at, all fees in one number, a link. Buys: the tokens received for the
+ * BCH the order locked. Sells: the BCH that reached the wallet after fees.
  */
 export function orderFilledText(o: TelegramOrderRow, r: Extract<TradeResult, { ok: true }>, name: string, dec: number, m?: Money): string {
-  const px = (raw: number) => (m ? m.px(perWholeToken(raw, dec)) : `${fmtPrice(perWholeToken(raw, dec))} sats`);
+  const n = `<b>${escapeHtml(name)}</b>`;
   const amt = (sats: bigint) => `${fmtBch(sats)}${m ? m.approx(sats) : ''}`;
-  const kind = o.kind === 'tp' ? 'take-profit' : 'limit buy';
-  const what = r.side === 'buy'
-    ? `Bought ${fmtTokens(BigInt(r.tokens), dec)} ${name} with the ${amt(BigInt(o.amount))} the order locked.`
-    : `Sold ${fmtTokens(BigInt(r.tokens), dec)} ${name}: ${amt(BigInt(r.vaultSatsDelta))} went to your wallet, after fees.`;
-  const fees = `Fees: Minty ${r.platformFee ?? '0'} sats, network ${r.minerFee} sats${r.protocolFee && r.protocolFee !== '0' ? `, DEX ${r.protocolFee} sats` : ''}.`;
-  const price = r.priceBefore > 0 && r.priceAfter > 0 ? `\nPrice per ${name}: ${px(r.priceBefore)} -> ${px(r.priceAfter)}${r.venues?.length ? ` via ${r.venues.join(' + ')}` : ''}.` : '';
-  return `✅ Order #${o.num} filled on-chain (${kind} ${name}).\n${what}${price}\n${fees}\n${net().explorerTx}${r.txid}${m ? m.note().replace(/<\/?i>/g, '') : ''}`;
+  const tokens = fmtTokens(BigInt(r.tokens), dec);
+  const line = r.side === 'buy'
+    ? `+${tokens} ${n} for ${amt(BigInt(o.amount))}`
+    : `Sold ${tokens} ${n} → +${amt(BigInt(r.vaultSatsDelta))}`;
+  // Average fill price: BCH through the pools per token (fees excluded, shown apart).
+  const avg = Number(r.tokens) > 0 && Number(r.sats) > 0 ? Number(r.sats) / Number(r.tokens) : 0;
+  const px = avg > 0 ? (m ? m.pxShort(perWholeToken(avg, dec)) : `${fmtPrice(perWholeToken(avg, dec))} sats`) : '';
+  const fees = [r.platformFee, r.minerFee, r.protocolFee].reduce((t, x) => t + BigInt(x ?? '0'), 0n);
+  const title = `${o.kind === 'tp' ? 'Take-profit' : 'Limit buy'} #${o.num} filled`;
+  return `✅ <b>${title}</b>\n${line}\n${px ? `Price ${px} · ` : ''}fees ${Number(fees).toLocaleString('en-US')} sats\n<a href="${net().explorerTx}${r.txid}">View transaction</a>${m && net().testCoins ? m.note() : ''}`;
 }
 
 const coinsOf = (o: TelegramOrderRow): OrderCoin[] => { try { return o.onchain ? JSON.parse(o.onchain) as OrderCoin[] : []; } catch { return []; } };
@@ -131,7 +138,7 @@ export async function runOrderTick(d: WatcherDeps): Promise<{ checked: number; f
       prices.delete(o.category);
       const dec = await decOfOrder(d, o.category);
       const m = await d.money?.(o.user_id).catch(() => undefined);
-      for (const r of results) if (r.ok) await d.notify(o.chat_id, orderFilledText(o, r, tokenName(d, o.category), dec, m)).catch(() => undefined);
+      for (const r of results) if (r.ok) await (d.notifyHtml ?? d.notify)(o.chat_id, orderFilledText(o, r, tokenName(d, o.category), dec, m)).catch(() => undefined);
     }
     if (left.length === 0) {
       armed.delete(o.id);

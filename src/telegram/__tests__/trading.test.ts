@@ -245,7 +245,7 @@ describe('order watcher (on-chain orders)', () => {
     h.setPool(pool(4_500_000n, 1_100_000n)); // ~4.09: below -10% (4.68), above -50%
     expect((await runOrderTick(wd)).filled).toBe(1);
     expect(h.orders.map(o => o.status)).toEqual(['filled', 'open']);
-    expect(notes[0]).toContain('Order #1 filled on-chain');
+    expect(notes[0]).toContain('Limit buy #1 filled');
     expect(h.signer.trade).not.toHaveBeenCalled(); // on-chain fills, never spot trades
   });
 
@@ -308,22 +308,24 @@ describe('order watcher (on-chain orders)', () => {
     expect(notes[0]).toContain('🔔 Alert #1 hit');
   });
 
-  it('the fill notice shows what reached the wallet, real prices per whole token, and the explorer link', () => {
+  it('the fill notice is short: what came in, the average price, total fees, a linked transaction', () => {
     const o = { num: 3, kind: 'tp', side: 'sell', amount: '5000' } as TelegramOrderRow;
     const r = { ok: true as const, txid: 'ab'.repeat(32), side: 'sell' as const, category: TEST, tokens: '1658162', sats: '260266', minerFee: '630', vaultSatsDelta: '259034', priceBefore: 0.1479, priceAfter: 0.1503, platformFee: '2602', venues: ['Cauldron'] };
     const t = orderFilledText(o, r, 'MINTY', 2);
-    expect(t).toContain('Order #3 filled on-chain (take-profit MINTY)');
-    expect(t).toContain('Sold 16,581.62 MINTY: 0.00259034');
-    expect(t).toContain('Price per MINTY: 14.79 sats -> 15.03 sats via Cauldron');
-    expect(t).toContain('Minty 2602 sats');
-    expect(t).not.toContain('0.000 ->');
-    expect(t).toContain(`chipnet.chaingraph.cash/tx/${'ab'.repeat(32)}`);
-    // In the user's display currency (here USD at $500/BCH): fiat first, sats alongside.
+    expect(t).toContain('✅ <b>Take-profit #3 filled</b>');
+    expect(t).toContain('Sold 16,581.62 <b>MINTY</b> → +0.00259034');
+    expect(t).toContain('Price 15.6961 sats'); // 260,266 sats / 16,581.62 MINTY
+    expect(t).toContain('fees 3,232 sats'); // Minty 2,602 + network 630
+    expect(t).toContain(`<a href="https://chipnet.chaingraph.cash/tx/${'ab'.repeat(32)}">View transaction</a>`);
+    expect(t.split('\n')).toHaveLength(4);
+    // In the user's display currency (here USD at $500/BCH).
     const usd = orderFilledText(o, r, 'MINTY', 2, makeMoney('USD', 500, { testnet: false }));
-    expect(usd).toMatch(/Price per MINTY: \$0\.0000\d+ \(14\.79 sats\) -> \$0\.0000\d+ \(15\.03 sats\)/);
-    expect(usd).toMatch(/0\.00259034 t?BCH \(≈ \$1\.30\)/); // tBCH in this (chipnet) test env
-    const noPrice = orderFilledText(o, { ...r, priceBefore: 0, priceAfter: 0 }, 'MINTY', 2);
-    expect(noPrice).not.toContain('Price');
+    expect(usd).toMatch(/Price \$0\.0000\d+ · fees/);
+    expect(usd).toMatch(/0\.00259034 t?BCH \(≈ \$1\.30\)/);
+    const buy = orderFilledText({ num: 5, kind: 'dip', side: 'buy', amount: '500000' } as TelegramOrderRow, { ...r, side: 'buy', tokens: '3329365', sats: '490099', platformFee: '4900', minerFee: '669' }, 'MINTY', 2);
+    expect(buy).toContain('✅ <b>Limit buy #5 filled</b>\n+33,293.65 <b>MINTY</b> for 0.005');
+    expect(buy).toContain('fees 5,569 sats');
+    expect(orderFilledText(o, r, '<b>x</b>', 2)).toContain('&lt;b&gt;x&lt;/b&gt;'); // token names are escaped
   });
 
   it('one fill per wallet per tick', async () => {

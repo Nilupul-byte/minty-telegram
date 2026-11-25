@@ -86,6 +86,10 @@ export async function initTelegram(): Promise<void> {
         if (dry) console.log(`[telegram] DRY RUN order notice to ${chatId}: ${text}`);
         else await sendMessage(chatId, text);
       },
+      notifyHtml: async (chatId, html) => {
+        if (dry) console.log(`[telegram] DRY RUN order notice to ${chatId}: ${html}`);
+        else await sendPanel(chatId, html);
+      },
     }, Number(process.env.ORDER_WATCH_INTERVAL_MS ?? 20_000));
     console.log('[telegram] Limit-order watcher started');
   }
