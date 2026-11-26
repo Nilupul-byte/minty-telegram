@@ -4,9 +4,10 @@
 //
 //   npm run bot          (reads .env)
 //
-// Serves GET /health, GET /stats (+ /stats.json) and POST /telegram/webhook.
+// Serves GET /health, GET /stats (+ /stats.json, /stats/<image>) and POST /telegram/webhook.
 import 'dotenv/config';
 import { createServer } from 'node:http';
+import { statsAsset } from './stats/assets.js';
 import { handleStatsRequest, handleTelegramWebhook, initTelegram, telegramEnabled, TELEGRAM_WEBHOOK_PATH } from './telegram/index.js';
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -24,6 +25,12 @@ const server = createServer((req, res) => {
   }
   if (req.method === 'GET' && (pathname === '/stats' || pathname === '/stats.json')) {
     void handleStatsRequest(pathname, res);
+    return;
+  }
+  if (req.method === 'GET' && pathname?.startsWith('/stats/')) {
+    const img = statsAsset(pathname);
+    res.writeHead(img ? 200 : 404, img ? { 'Content-Type': 'image/webp', 'Cache-Control': 'public, max-age=604800' } : { 'Content-Type': 'text/plain' });
+    res.end(img ?? 'not found');
     return;
   }
   if (req.method === 'GET' && pathname === '/health') {

@@ -30,6 +30,7 @@ import type { UiDeps } from './ui.js';
 import { StatsService, holdingsVia } from '../stats/service.js';
 import { publicStats } from '../stats/compute.js';
 import { renderStatsPage } from '../stats/page.js';
+import { hasLogo, iconCategories } from '../stats/assets.js';
 
 export const TELEGRAM_WEBHOOK_PATH = '/telegram/webhook';
 const MAX_BODY_BYTES = 1_000_000;
@@ -158,7 +159,7 @@ export async function handleStatsRequest(pathname: string, res: ServerResponse):
     const height = market ? await market.provider.getBlockHeight().catch(() => null) : null;
     const b = await getBot().catch(() => null);
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=30' });
-    res.end(renderStatsPage(pub, { network: vaultConfig?.network ?? 'chipnet', botUsername: b?.username, blockHeight: height }));
+    res.end(renderStatsPage(pub, { network: vaultConfig?.network ?? 'chipnet', botUsername: b?.username, blockHeight: height, icons: iconCategories, logo: hasLogo }));
   }
   return true;
 }

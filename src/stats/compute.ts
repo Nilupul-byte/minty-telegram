@@ -252,7 +252,7 @@ export function publicStats(s: Stats, nameOf: (category: string) => string, dash
       periods: Object.fromEntries(Object.entries(dash.periods).map(([k, p]) => [k, per(p)])) as Record<Period, ReturnType<typeof per>>,
       daily: dash.daily.map(d => ({ day: d.day, buySats: b(d.buySats), sellSats: b(d.sellSats), trades: d.trades, newWallets: d.newWallets, ...(opts.showRevenue ? { feesSats: b(d.feesSats) } : {}) })),
       venues: dash.venues.map(v => ({ venue: v.venue, volumeSats: b(v.volumeSats), trades: v.trades })),
-      recent: dash.recent.map(r => ({ at: new Date(r.at).toISOString(), side: r.side, token: nameOf(r.category), sats: b(r.sats), wallet: shortWallet(r.wallet), txid: r.txid })),
+      recent: dash.recent.map(r => ({ at: new Date(r.at).toISOString(), side: r.side, token: nameOf(r.category), category: r.category, sats: b(r.sats), wallet: shortWallet(r.wallet), txid: r.txid })),
     } : {}),
     ...(opts.showRevenue ? { revenue: { feesSats: b(s.platformFeesSats) } } : {}),
   };

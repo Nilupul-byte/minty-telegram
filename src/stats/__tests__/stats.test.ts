@@ -97,12 +97,22 @@ describe('stats service + page', () => {
     const ev = [trade(T0, A, 'buy', TOK, 10n, 100_000n, -102_000n)];
     const pub = publicStats(computeStats({ events: ev, now: T0 }), () => '<script>x</script>', computeDashboard(ev, T0));
     const html = renderStatsPage(pub, { network: 'chipnet', botUsername: 'testymiintybot', blockHeight: 123456 });
-    expect(html).toContain('by the numbers');
+    expect(html).toContain('Minty\'s <em>ledger</em>');
     expect(html).toContain('0.001000 tBCH');
     expect(html).toContain('https://t.me/testymiintybot');
     expect(html).toContain('123,456');
     expect(html).not.toContain('<script>x');
     expect(renderStatsPage(null, { network: 'chipnet' })).toContain('Try again in a minute');
+  });
+
+  it('shows token icons only for categories that have one, and Minty\'s logo when present', () => {
+    const ev = [trade(T0, A, 'buy', TOK, 10n, 100_000n, -102_000n), trade(T0, B, 'buy', TOK2, 10n, 100_000n, -102_000n)];
+    const pub = publicStats(computeStats({ events: ev, now: T0 }), c => c.slice(0, 4), computeDashboard(ev, T0));
+    const html = renderStatsPage(pub, { network: 'mainnet', icons: new Set([TOK]), logo: true });
+    expect(html).toContain(`/stats/t/${TOK}.webp`);
+    expect(html).not.toContain(`/stats/t/${TOK2}.webp`); // falls back to initials
+    expect(html).toContain('src="/stats/minty.webp"');
+    expect(renderStatsPage(pub, { network: 'mainnet' })).not.toContain('/stats/minty.webp');
   });
 });
 

@@ -16,16 +16,13 @@ import 'dotenv/config';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { net } from '../src/network.js';
 import { CAULDRON_INDEXER } from '../src/vault/vendor/discovery.js';
-import { metaFromIndexer } from '../src/vault/market.js';
-import { safeIconUrl } from '../src/telegram/icons.js';
+import { downloadTokenIcon, type IndexerToken } from './lib/token-icon.js';
 
 type SharpFn = (input: Buffer, o?: { animated?: boolean }) => { resize(w: number, h: number, o: unknown): { png(): { toBuffer(): Promise<Buffer> } } };
 const sharp: SharpFn = await import('sharp' as string).then(m => (m as { default: SharpFn }).default).catch(() => {
   throw new Error('install the image library first: npm install --no-save sharp@0.35.5');
 });
 const MAP_FILE = 'src/telegram/token-emoji.json';
-// Public IPFS gateways, tried in order (they rate-limit at times).
-const IPFS_GATEWAYS = ['https://gateway.pinata.cloud/ipfs/', 'https://ipfs.io/ipfs/', 'https://dweb.link/ipfs/', 'https://w3s.link/ipfs/'];
 const argv = process.argv.slice(2);
 const owner = Number(argv[argv.indexOf('--owner') + 1]);
 if (!Number.isInteger(owner) || owner <= 0) throw new Error('usage: ... --owner <telegram user id>');
@@ -50,27 +47,15 @@ const setName = `minty_tokens_by_${me.username}`;
 const exists = await call<unknown>('getStickerSet', { name: setName }).then(() => true, () => false);
 console.log(`Bot @${me.username}, ${network}, set ${setName} (${exists ? 'exists' : 'new'}), ${cats.length} tokens`);
 
-const metas = await fetch(`${CAULDRON_INDEXER[network]}/tokens/list_cached_by_ids?ids=${cats.join(',')}`).then(r => r.json()) as Array<{ token_id: string; display_symbol?: string }>;
+const metas = await fetch(`${CAULDRON_INDEXER[network]}/tokens/list_cached_by_ids?ids=${cats.join(',')}`).then(r => r.json()) as IndexerToken[];
 let created = exists;
 for (const c of cats) {
   const m = metas.find(t => t.token_id === c);
   const label = m?.display_symbol ?? c.slice(0, 8);
   if (map[network][c]) { console.log(`  ${label}: already have ${map[network][c]}`); continue; }
-  // BCMR icons are https or ipfs:// (fetched through a public gateway; this is a local admin script).
-  const rawIcon = (m as { bcmr?: { uris?: { icon?: unknown } } } | undefined)?.bcmr?.uris?.icon;
-  const ipfs = typeof rawIcon === 'string' && /^ipfs:\/\/[A-Za-z0-9./_-]+$/.test(rawIcon) ? rawIcon.slice(7) : null;
-  const candidates = ipfs ? IPFS_GATEWAYS.map(g => `${g}${ipfs}`) : [metaFromIndexer(m as never).icon].filter((x): x is string => !!x);
-  const urls = candidates.map(u => safeIconUrl(u)).filter((u): u is URL => !!u);
-  if (!urls.length) { console.log(`  ${label}: no usable icon, skipped`); continue; }
-  let res: Response | null = null;
-  for (const u of urls) {
-    res = await fetch(u, { signal: AbortSignal.timeout(30_000) }).catch(() => null);
-    if (res?.ok && (res.headers.get('content-type') ?? '').startsWith('image/')) break;
-    res = null;
-  }
-  if (!res) { console.log(`  ${label}: icon download failed on every gateway, skipped`); continue; }
-  const raw = Buffer.from(await res.arrayBuffer());
-  if (raw.length > 4_000_000) { console.log(`  ${label}: icon too large, skipped`); continue; }
+  const icon = await downloadTokenIcon(m);
+  if ('skip' in icon) { console.log(`  ${label}: ${icon.skip}, skipped`); continue; }
+  const raw = icon.bytes;
   // Exactly 100x100 (Telegram's custom emoji size), transparent padding, PNG.
   const png = await sharp(raw, { animated: false }).resize(100, 100, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } }).png().toBuffer();
   const form = new FormData();
