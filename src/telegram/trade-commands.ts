@@ -14,7 +14,7 @@
 //   /orders, /cancel <n|all>       (n = the user's own order number, see db num)
 import type { Pool } from '../vault/vendor/pools.js';
 import type { Wallet } from '../vault/wallet-record.js';
-import { afterFee, platformFeeBps, sellQuote, sellSizes, TRADE_FEE_RESERVE, type ChainCoin, type TokenInfo, type TokenMeta } from '../vault/market.js';
+import { afterFee, platformFeeBps, sellQuote, sellSizes, TRADE_FEE_RESERVE, type ChainCoin, type TokenInfo, type TokenMeta, type ChartRange, type PricePoint } from '../vault/market.js';
 import { TOKEN_COIN_SATS } from '../vault/vendor/wallet.js';
 import type { OrderCoin } from '../signer/orders.js';
 import type { Money } from './fiat.js';
@@ -67,6 +67,8 @@ export interface TradeDeps {
   tokenInfo?(category: string): Promise<TokenInfo | null>;
   /** Display decimals + icon (published token metadata; decimals 0 when unknown). */
   tokenMeta?(category: string): Promise<TokenMeta>;
+  /** Price history for the 📊 chart (indexer, display only). Absent or empty = no chart. */
+  priceHistory?(category: string, range: ChartRange): Promise<PricePoint[]>;
   vaultCoins(v: UserVault): Promise<ChainCoin[]>;
   signer: SignerClient | null;
   orders: {

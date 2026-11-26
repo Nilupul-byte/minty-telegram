@@ -260,7 +260,7 @@ describe('token dashboard', () => {
     await say(w.d, TEST);
     const panel = w.sent.at(-1)!.html;
     // Pool price 5 sats/token at $200/BCH = $0.00001, sats kept alongside.
-    expect(panel).toContain('Price: <b>$0.00001 (5 sats)</b>');
+    expect(panel).toContain('Price: <b>$0.0₄1 (5 sats)</b>');
     expect(panel).toContain('USD at the mainnet BCH rate (1 BCH = $200.00). Test coins have no real value.');
     // A rate outage falls back to BCH and says so, never shows a wrong number.
     await tap(w.d, 'g:c:EUR');
@@ -432,5 +432,69 @@ describe('what the UI leaves alone', () => {
     const w = world();
     expect(await cmd(w.d, 'buy', 'TEST 0.001')).toBe(false);
     expect(await cmd(w.d, 'withdraw', 'confirm')).toBe(false);
+  });
+});
+
+describe('📊 chart', () => {
+  const PANEL = 101; // the token panel's message id in world() (first message sent)
+  const tapOn = (d: UiDeps, data: string, messageId: number) =>
+    handleUiCallback(d, { id: `c${messageId}${data}`, from, data, message: { message_id: messageId, chat: dm, date: 0 } } as TgCallbackQuery);
+  function chartWorld(history: Array<{ t: number; p: number }>) {
+    const w = world();
+    const photos: Array<{ kind: 'send' | 'edit'; id: number; png: Uint8Array; caption: string; keyboard?: Array<Array<{ text: string; callback_data?: string }>> }> = [];
+    w.d.io.sendPhoto = async (_c, png, caption, o) => { photos.push({ kind: 'send', id: 900, png, caption, keyboard: o?.keyboard as never }); return { message_id: 900 }; };
+    w.d.io.editPhoto = async (_c, id, png, caption, o) => { photos.push({ kind: 'edit', id, png, caption, keyboard: o?.keyboard as never }); };
+    const ranges: string[] = [];
+    w.d.trade.priceHistory = async (_c, r) => { ranges.push(r); return history; };
+    return { ...w, photos, ranges };
+  }
+
+  it('the panel button sends a chart; range buttons redraw it in place; ✕ closes it', async () => {
+    const w = chartWorld([{ t: 1, p: 4 }, { t: 2, p: 4.5 }, { t: 3, p: 4.2 }]);
+    await say(w.d, TEST);
+    expect(buttons(w.sent.at(-1) as never)).toContain('📊 Chart');
+    // A stale chart message (not the panel, not the open chart) is refused.
+    await tapOn(w.d, 'c:7d', 777);
+    expect(w.photos).toHaveLength(0);
+    expect(w.answers.at(-1)).toBe('Open the token again to see its chart.');
+    await tapOn(w.d, 'c:1d', PANEL);
+    const first = w.photos[0];
+    expect(first.kind).toBe('send');
+    expect([...first.png.slice(1, 4)].map(c => String.fromCharCode(c)).join('')).toBe('PNG');
+    // Live pool price (5) closes the line: +25% from 4, high 5, low 4.
+    expect(first.caption).toContain('<b>TEST</b> · 24h');
+    expect(first.caption).toContain('🟢 +25.0%');
+    expect(first.caption).toContain('High 5 sats · Low 4 sats');
+    expect(first.keyboard!.flat().map(b => b.text)).toEqual(['• 24h', '7d', '30d', '✕ Close']);
+    await tapOn(w.d, 'c:7d', 900);
+    expect(w.photos[1]).toMatchObject({ kind: 'edit', id: 900 });
+    expect(w.ranges).toEqual(['1d', '7d']);
+    await tapOn(w.d, 'c:x', 900);
+    expect(w.removed).toContain(900);
+  });
+
+  it('no history: a short toast, no picture', async () => {
+    const w = chartWorld([]);
+    await say(w.d, TEST);
+    await tapOn(w.d, 'c:1d', PANEL);
+    expect(w.photos).toHaveLength(0);
+    expect(w.answers.at(-1)).toBe('No price history for this token yet.');
+  });
+
+  it('rejects made-up ranges', async () => {
+    const w = chartWorld([{ t: 1, p: 4 }, { t: 2, p: 5 }]);
+    await say(w.d, TEST);
+    await tapOn(w.d, 'c:999d', PANEL);
+    await tapOn(w.d, 'c:__proto__', PANEL);
+    expect(w.photos).toHaveLength(0);
+  });
+});
+
+describe('Buy list', () => {
+  it('prices are per whole token (a token with 2 decimals shows 100x the raw price)', async () => {
+    const w = world();
+    w.d.trade.tokenMeta = async () => ({ decimals: 2, icon: null });
+    await tap(w.d, 'b');
+    expect(buttons(w.edits.at(-1))).toContain('TEST · 500 sats');
   });
 });

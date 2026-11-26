@@ -97,6 +97,47 @@ export async function sendDocument(chatId: number, filename: string, content: st
   if (!body || !body.ok) throw new TelegramApiError('sendDocument', body?.error_code ?? res.status, body?.description ?? 'no response body');
 }
 
+async function upload<T>(method: string, form: FormData): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}/bot${token()}/${method}`, { method: 'POST', body: form, signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS) });
+  } catch (err) {
+    throw new TelegramApiError(method, undefined, err instanceof Error ? err.name : 'network error');
+  }
+  const body = (await res.json().catch(() => null)) as { ok: boolean; result?: T; description?: string; error_code?: number } | null;
+  if (!body || !body.ok) throw new TelegramApiError(method, body?.error_code ?? res.status, body?.description ?? 'no response body');
+  return body.result as T;
+}
+
+/** A PNG with an HTML caption and buttons (the 📊 chart). */
+export async function sendPhoto(chatId: number, png: Uint8Array, captionHtml: string, o: PanelOptions = {}): Promise<{ message_id: number }> {
+  const form = new FormData();
+  form.set('chat_id', String(chatId));
+  form.set('photo', new Blob([new Uint8Array(png)], { type: 'image/png' }), 'chart.png');
+  form.set('caption', captionHtml.slice(0, 1024));
+  form.set('parse_mode', 'HTML');
+  const markup = replyMarkup(o, true);
+  if (markup) form.set('reply_markup', JSON.stringify(markup));
+  return upload('sendPhoto', form);
+}
+
+/** Swaps the picture and caption of a photo message in place (chart range buttons). */
+export async function editPhoto(chatId: number, messageId: number, png: Uint8Array, captionHtml: string, o: PanelOptions = {}): Promise<void> {
+  const form = new FormData();
+  form.set('chat_id', String(chatId));
+  form.set('message_id', String(messageId));
+  form.set('media', JSON.stringify({ type: 'photo', media: 'attach://chart', caption: captionHtml.slice(0, 1024), parse_mode: 'HTML' }));
+  form.set('chart', new Blob([new Uint8Array(png)], { type: 'image/png' }), 'chart.png');
+  const markup = replyMarkup(o, true);
+  if (markup) form.set('reply_markup', JSON.stringify(markup));
+  try {
+    await upload('editMessageMedia', form);
+  } catch (err) {
+    if (err instanceof TelegramApiError && /message is not modified/i.test(err.message)) return;
+    throw err;
+  }
+}
+
 // ---- Interactive panels (button UI) ----
 // Panels are our own fixed text with HTML formatting (addresses in <code> so
 // they copy on tap). Every dynamic value is escaped with escapeHtml().

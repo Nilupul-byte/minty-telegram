@@ -246,6 +246,7 @@ export class Market {
   }
 
   private infoCache = new Map<string, { at: number; info: TokenInfo | null }>();
+  private historyCache = new Map<string, { at: number; points: PricePoint[] }>();
   private metaCache = new Map<string, { at: number; meta: TokenMeta }>();
   private metaInflight = new Map<string, Promise<TokenMeta>>();
 
@@ -317,6 +318,43 @@ export class Market {
   }
 
   /**
+   * Price history from Cauldron's indexer (cached 5 min): one average price
+   * (sats per raw unit) per step, oldest first. The indexer skips steps
+   * without trades; those carry the last price forward (a flat line is what
+   * really happened). Display only. Empty when the indexer has nothing
+   * (Guanaco-only tokens, most of chipnet) or is down.
+   */
+  async priceHistory(category: string, range: ChartRange): Promise<PricePoint[]> {
+    if (!/^[0-9a-f]{64}$/.test(category)) return [];
+    const key = `${category}:${range}`;
+    const hit = this.historyCache.get(key);
+    if (hit && Date.now() - hit.at < 5 * 60_000) return hit.points;
+    const { span, step } = CHART_RANGES[range];
+    const end = Math.floor(Date.now() / 1000);
+    const start = end - span;
+    let points: PricePoint[] = [];
+    try {
+      const r = await fetch(`${CAULDRON_INDEXER[this.network]}/price/${category}/history?start=${start}&end=${end}&stepsize=${step}`, { signal: AbortSignal.timeout(8_000) });
+      const body = (r.ok ? await r.json() : { history: [] }) as { history?: Array<{ avg?: unknown; time?: unknown }> };
+      const raw = (body.history ?? [])
+        .map(h => ({ t: Number(h.time), p: Number(h.avg) }))
+        .filter(x => Number.isFinite(x.t) && Number.isFinite(x.p) && x.p > 0)
+        .sort((a, b) => a.t - b.t);
+      for (const x of raw) {
+        const last = points.at(-1);
+        // Fill skipped steps with the last price (bounded: span / step steps at most).
+        if (last) for (let t = last.t + step; t < x.t && points.length < 2_000; t += step) points.push({ t, p: last.p });
+        points.push(x);
+      }
+    } catch {
+      points = []; // indexer down: no chart, trading is unaffected
+    }
+    if (this.historyCache.size > 500) this.historyCache.clear(); // any pasted token id can be charted: stay bounded
+    this.historyCache.set(key, { at: Date.now(), points });
+    return points;
+  }
+
+  /**
    * Spot price at the deepest pool, plus every pool (for routed quotes).
    * `fresh`: read the chain now (a trade's quote); `display`: a cached read up
    * to 10 min old is fine (lists); otherwise up to poolCacheMs old.
@@ -351,6 +389,16 @@ export function metaFromIndexer(t: IndexerToken | undefined): TokenMeta {
     icon: typeof icon === 'string' && icon.length <= 500 && /^https:\/\/[^\s"'<>]+$/.test(icon) ? icon : null,
   };
 }
+
+/** Chart ranges: how far back, and one point per `step` seconds. */
+export const CHART_RANGES = {
+  '1d': { span: 86_400, step: 900 },
+  '7d': { span: 7 * 86_400, step: 3_600 },
+  '30d': { span: 30 * 86_400, step: 14_400 },
+} as const;
+export type ChartRange = keyof typeof CHART_RANGES;
+/** One chart point: unix seconds, average price in sats per raw token unit. */
+export interface PricePoint { t: number; p: number }
 
 export interface TokenInfo extends TokenMeta {
   name: string | null;

@@ -20,7 +20,8 @@ import type { Wallet, WalletJson } from '../vault/wallet-record.js';
 import type { VaultBalance, AddressCheck } from '../vault/service.js';
 import type { TradeDeps } from './trade-commands.js';
 import { DEFAULT_SLIPPAGE_BPS, ORDER_TTL_DAYS, MAX_OPEN_ORDERS, explainFailure, orderLine, placeOnchainOrder, tokenCoins } from './trade-commands.js';
-import { sellQuote } from '../vault/market.js';
+import { sellQuote, CHART_RANGES, type ChartRange } from '../vault/market.js';
+import { chartPng, chartStats } from './chart.js';
 import { CURRENCIES, isCurrency, makeMoney, type CurrencyCode, type Money } from './fiat.js';
 import type { TradeRequest } from '../signer/policy.js';
 import { CUSTOM_CHOICES, DEFAULT_GUARDRAILS, WALLET_NOUN, validateGuardrails, type Guardrails } from '../vault/presets.js';
@@ -37,6 +38,9 @@ export interface UiIo {
   sendDocument(chatId: number, filename: string, content: string, caption: string): Promise<void>;
   /** Delete a message (🗑, and replacing a dashboard after a trade). */
   remove?(chatId: number, messageId: number): Promise<void>;
+  /** 📊 chart: a PNG with an HTML caption, and swapping it in place. Absent = no charts. */
+  sendPhoto?(chatId: number, png: Uint8Array, captionHtml: string, o?: { keyboard?: InlineKeyboard }): Promise<{ message_id: number }>;
+  editPhoto?(chatId: number, messageId: number, png: Uint8Array, captionHtml: string, o?: { keyboard?: InlineKeyboard }): Promise<void>;
 }
 
 export interface UiDeps {
@@ -103,6 +107,8 @@ interface Session {
   withdrawCategory?: string;
   /** Pending second tap for a high-impact buy. */
   confirmBuy?: { data: string; until: number };
+  /** The open 📊 chart message: its range buttons redraw it in place. */
+  chart?: { category: string; messageId: number };
 }
 
 const sessions = new Map<number, Session>();
@@ -279,9 +285,13 @@ async function homeScreen(d: UiDeps, userId: number): Promise<Screen> {
 async function buyPickScreen(d: UiDeps, userId: number): Promise<Screen> {
   const list = d.trade.tokens.list;
   const m = await moneyFor(d, userId);
-  const prices = await Promise.all(list.map(t => d.trade.price(t.category, 'display').catch(() => null)));
+  const [prices, decs] = await Promise.all([
+    Promise.all(list.map(t => d.trade.price(t.category, 'display').catch(() => null))),
+    decMap(d, list.map(t => t.category)),
+  ]);
   const kb: InlineKeyboard = [];
-  list.forEach((t, i) => { if (prices[i]) kb.push([btn(`${tokenLabel(d, t.category)} · ${m.pxShort(prices[i]!.price)}`, `t:o:${i}`)]); });
+  // Prices are per raw unit: show them per whole token (MINTY has 2 decimals).
+  list.forEach((t, i) => { if (prices[i]) kb.push([btn(`${tokenLabel(d, t.category)} · ${m.pxShort(perWholeToken(prices[i]!.price, decs.get(t.category) ?? 0))}`, `t:o:${i}`)]); });
   kb.push(menuRow());
   return { html: `🟢 <b>Buy</b>\n\nPick a token, or paste any token id with a Cauldron or Guanaco pool.${m.note()}`, keyboard: kb };
 }
@@ -395,7 +405,7 @@ async function tokenScreen(d: UiDeps, userId: number): Promise<Screen> {
 
   const kb: InlineKeyboard = [];
   if (!w) {
-    kb.push([btn(`➕ Create ${WALLET_NOUN}`, 'w:n', 'success')], navRow());
+    kb.push([btn(`➕ Create ${WALLET_NOUN}`, 'w:n', 'success')], [btn('📊 Chart', 'c:1d')], navRow());
     return { html: `${html}\n\nCreate a ${WALLET_NOUN} to trade.`, keyboard: kb };
   }
   const v = walletVault(d, w);
@@ -426,9 +436,40 @@ async function tokenScreen(d: UiDeps, userId: number): Promise<Screen> {
   }
   kb.push([btn(`📈 B Slip ${st.slippage_bps / 100}%`, 't:bs'), btn(`📉 S Slip ${st.sell_slippage_bps / 100}%`, 't:ss')]);
   kb.push([btn(`💼 ${w.label}${wallets.length > 1 ? ' ⇄' : ''}`, wallets.length > 1 ? 't:wc' : 'w'), btn('⏰ Orders', 'o'), btn('🔔 Alert', 'l:k:alert')]);
-  kb.push([btn('🎯 Limit / TP / SL', 'l')]);
+  kb.push([btn('📊 Chart', 'c:1d'), btn('🎯 Limit / TP / SL', 'l')]);
   kb.push(navRow());
   return { html, keyboard: kb };
+}
+
+const RANGE_LABEL: Record<ChartRange, string> = { '1d': '24h', '7d': '7d', '30d': '30d' };
+const isRange = (x: string | undefined): x is ChartRange => !!x && Object.hasOwn(CHART_RANGES, x);
+
+/**
+ * 📊 chart for one token: the picture plus a short caption (price now, change,
+ * high/low over the range, in the user's currency). Null when the indexer has
+ * no history for it. The live pool price closes the line so it matches the panel.
+ */
+async function chartView(d: UiDeps, userId: number, category: string, range: ChartRange): Promise<{ png: Uint8Array; caption: string; keyboard: InlineKeyboard } | null> {
+  if (!d.trade.priceHistory) return null;
+  const [hist, live, m, dec] = await Promise.all([
+    d.trade.priceHistory(category, range).catch(() => []),
+    d.trade.price(category, 'display').catch(() => null),
+    moneyFor(d, userId),
+    decOf(d, category),
+  ]);
+  const points = live ? [...hist, { t: Math.floor((d.now?.() ?? Date.now()) / 1000), p: live.price }] : hist;
+  const st = chartStats(points);
+  if (!st || hist.length < 2) return null;
+  const px = (raw: number) => esc(m.pxShort(perWholeToken(raw, dec)));
+  const pct = `${st.changePct > 0 ? '+' : ''}${st.changePct.toFixed(1)}%`;
+  const caption = `${tokenEmoji(category)} <b>${esc(tokenLabel(d, category))}</b> · ${RANGE_LABEL[range]}\n`
+    + `${px(st.last)} · <b>${st.changePct >= 0 ? '🟢' : '🔴'} ${pct}</b>\n`
+    + `High ${px(st.high)} · Low ${px(st.low)}`;
+  const keyboard: InlineKeyboard = [
+    (Object.keys(CHART_RANGES) as ChartRange[]).map(r => btn(r === range ? `• ${RANGE_LABEL[r]}` : RANGE_LABEL[r], `c:${r}`)),
+    [btn('✕ Close', 'c:x')],
+  ];
+  return { png: await chartPng(points), caption, keyboard };
 }
 
 async function limitScreen(d: UiDeps, userId: number): Promise<Screen> {
@@ -649,7 +690,7 @@ async function marketTrade(d: UiDeps, userId: number, side: 'buy' | 'sell', amou
   if (!r.ok) return `❌ Not traded: ${esc(explainFailure(r))}`;
   const name = esc(tokenLabel(d, category));
   const [m, dec] = await Promise.all([moneyFor(d, userId), decOf(d, category)]);
-  const forSats = `${bchShort(BigInt(r.sats))} ${U()}${esc(m.approx(BigInt(r.sats)))}`;
+  const forSats = `${bchShort(BigInt(r.sats))} ${U()}${m.approx(BigInt(r.sats))}`;
   return `✅ ${r.side === 'buy' ? `Bought <b>${fmtTokens(BigInt(r.tokens), dec)}</b> ${name} for ${forSats}` : `Sold <b>${fmtTokens(BigInt(r.tokens), dec)}</b> ${name} for ${forSats}`} · ${esc(w.label)}\n${r.venues?.length ? `🧭 via ${esc(r.venues.join(' + '))}${r.txids && r.txids.length > 1 ? ` (${r.txids.length} txs)` : ''}\n` : ''}${r.partial ? '⚠️ Partly filled, the rest was not traded.\n' : ''}Fee ${r.minerFee} sats network${r.platformFee && r.platformFee !== '0' ? ` + ${r.platformFee} Minty (1%)` : ''}${r.protocolFee && r.protocolFee !== '0' ? ` + ${r.protocolFee} DEX` : ''} · price ${fmtPrice(perWholeToken(r.priceBefore, dec))} → ${fmtPrice(perWholeToken(r.priceAfter, dec))}${r.budgetSpent ? `\nBudget used today: ${bchShort(BigInt(r.budgetSpent))} ${U()}, ${r.budgetTrades} trades` : ''}\n<a href="${EXPLORER()}${r.txid}">View transaction</a>`;
 }
 
@@ -848,7 +889,7 @@ export async function handleUiCallback(d: UiDeps, q: TgCallbackQuery): Promise<v
   if (data.length > 64 || !rateOk(userId, d.now?.() ?? Date.now())) { await answer('Slow down a little 🙂'); return; }
   const [a, b, c] = data.split(':');
   // Any screen other than the token dashboard stops its auto-refresh (it edits the same message).
-  if (a !== 't') stopAutoRefresh(userId);
+  if (a !== 't' && a !== 'c') stopAutoRefresh(userId); // a chart is its own message
   let toast: string | undefined;
   let alert = false;
 
@@ -998,6 +1039,24 @@ export async function handleUiCallback(d: UiDeps, q: TgCallbackQuery): Promise<v
       }
       await show(tokenScreen(d, userId));
       break;
+    }
+    case 'c': {
+      if (b === 'x') { await answer(); if (s.chart?.messageId === mid) s.chart = undefined; await d.io.remove?.(chatId, mid); return; }
+      if (!isRange(b) || !d.io.sendPhoto || !d.io.editPhoto) { await answer(); return; }
+      // From the chart message: redraw it. From the token panel: a new chart for its token.
+      // An old chart we no longer know (bot restarted): never redraw it with another token.
+      const inPlace = s.chart?.messageId === mid;
+      const category = inPlace ? s.chart!.category : s.panel?.messageId === mid ? s.token?.category : undefined;
+      if (!category) { await answer('Open the token again to see its chart.'); return; }
+      const v = await chartView(d, userId, category, b);
+      if (!v) { await answer('No price history for this token yet.'); return; }
+      await answer();
+      if (inPlace) await d.io.editPhoto(chatId, mid, v.png, v.caption, { keyboard: v.keyboard });
+      else {
+        const sent = await d.io.sendPhoto(chatId, v.png, v.caption, { keyboard: v.keyboard });
+        s.chart = { category, messageId: sent.message_id };
+      }
+      return;
     }
     case 'del':
       stopAutoRefresh(userId);

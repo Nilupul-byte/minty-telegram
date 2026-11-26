@@ -110,7 +110,9 @@ export async function runOrderTick(d: WatcherDeps): Promise<{ checked: number; f
     if (o.kind === 'alert') {
       armed.delete(o.id);
       d.update(o.id, { status: 'filled', note: null });
-      await d.notify(o.chat_id, `🔔 Alert #${o.num} hit: ${d.tokens.list.find(t => t.category === o.category)?.name ?? o.category.slice(0, 8)} is now ${p.price.toPrecision(5)} sats/token (target ${o.direction === 'below' ? '<=' : '>='} ${o.trigger_price.toPrecision(5)}).`).catch(() => undefined);
+      const dec = await decOfOrder(d, o.category);
+      const px = (raw: number) => fmtPrice(perWholeToken(raw, dec));
+      await d.notify(o.chat_id, `🔔 Alert #${o.num} hit: ${d.tokens.list.find(t => t.category === o.category)?.name ?? o.category.slice(0, 8)} is now ${px(p.price)} sats/token (target ${o.direction === 'below' ? '<=' : '>='} ${px(o.trigger_price)}).`).catch(() => undefined);
       continue;
     }
 

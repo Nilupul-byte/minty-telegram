@@ -4,7 +4,7 @@ import type { TradeResult } from '../../signer/policy.js';
 // market, signer and order store are fakes; the pool math is the real one.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { hexToBin } from '@bitauth/libauth';
-import { parseBchAmount, parsePercent, parseTrigger, parseLevels, fmtBch } from '../trade-parse.js';
+import { parseBchAmount, parsePercent, parseTrigger, parseLevels, fmtBch, fmtPrice, fmtSmall } from '../trade-parse.js';
 import { handleTradeCommand, orderMinOutFor, resolveToken, triggered, type TradeDeps, type UserVault } from '../trade-commands.js';
 import { orderFilledText, runOrderTick, resetArmed, type WatcherDeps } from '../order-watcher.js';
 import { quote, planOrder, sellQuote, sellSizes } from '../../vault/market.js';
@@ -33,6 +33,22 @@ const params: WalletParams = {
   windowSeconds: 86_400n,
 };
 const vault: UserVault = { params, json: paramsToJson(params) };
+
+describe('price text', () => {
+  it('never shows e-notation: 4 significant digits, subscript zero count from 4 zeros', () => {
+    expect(fmtPrice(11.9148)).toBe('11.9148');
+    expect(fmtPrice(0.5)).toBe('0.5');
+    expect(fmtPrice(0.01234)).toBe('0.01234');
+    expect(fmtPrice(0.0002462)).toBe('0.0002462');
+    expect(fmtPrice(0.00002462)).toBe('0.0₄2462');
+    expect(fmtPrice(1.234e-7)).toBe('0.0₆1234');
+    expect(fmtPrice(3e-12)).toBe('0.0₁₁3');
+    // Rounding carries into the next power of ten.
+    expect(fmtSmall(0.000099996)).toBe('0.0001');
+    expect(fmtSmall(0)).toBe('0');
+    expect(fmtPrice(1e-9)).not.toMatch(/e/);
+  });
+});
 
 describe('parsing', () => {
   it('amounts', () => {
@@ -320,7 +336,7 @@ describe('order watcher (on-chain orders)', () => {
     expect(t.split('\n')).toHaveLength(4);
     // In the user's display currency (here USD at $500/BCH).
     const usd = orderFilledText(o, r, 'MINTY', 2, makeMoney('USD', 500, { testnet: false }));
-    expect(usd).toMatch(/Price \$0\.0000\d+ · fees/);
+    expect(usd).toMatch(/Price \$0\.0₄\d+ · fees/);
     expect(usd).toMatch(/0\.00259034 t?BCH \(≈ \$1\.30\)/);
     const buy = orderFilledText({ num: 5, kind: 'dip', side: 'buy', amount: '500000' } as TelegramOrderRow, { ...r, side: 'buy', tokens: '3329365', sats: '490099', platformFee: '4900', minerFee: '669' }, 'MINTY', 2);
     expect(buy).toContain('✅ <b>Limit buy #5 filled</b>\n+33,293.65 <b>MINTY</b> for 0.005');

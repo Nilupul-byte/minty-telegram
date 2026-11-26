@@ -5,7 +5,7 @@
 //
 // Rates: BitPay's public rates (covers every currency below, incl. VES), then
 // CoinGecko (no VES) as a fallback. Cached; no user data is ever sent.
-import { fmtPrice } from './trade-parse.js';
+import { fmtPrice, fmtSmall } from './trade-parse.js';
 
 export const CURRENCIES = [
   { code: 'BCH', label: 'BCH', symbol: '' },
@@ -100,7 +100,7 @@ export function fmtFiat(v: number, code: CurrencyCode, kind: 'amount' | 'price' 
   let num: string;
   if (abs === 0) num = '0';
   else if (kind === 'amount') num = abs < 10 ** -dp ? `<${(10 ** -dp).toFixed(dp)}` : grouped(abs);
-  else num = abs >= 1000 ? grouped(abs) : abs.toPrecision(4).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+  else num = abs >= 1000 ? grouped(abs) : fmtSmall(abs);
   const lt = num.startsWith('<') ? '<' : '';
   return `${lt}${v < 0 ? '−' : ''}${sym}${sym.endsWith('.') ? ' ' : ''}${num.replace(/^</, '')}`;
 }
@@ -116,7 +116,7 @@ export interface Money {
   px(satsPerToken: number): string;
   /** Short form for buttons: "11.91 sats" or "$0.0000246". */
   pxShort(satsPerToken: number): string;
-  /** " (≈ $1.23)" for an amount of sats, or "" in BCH mode. */
+  /** " (≈ $1.23)" for an amount of sats, or "" in BCH mode. HTML ("&lt;$0.01"). */
   approx(sats: bigint): string;
   /** Footer line when fiat was shown on this screen, else "". */
   note(): string;
@@ -138,7 +138,8 @@ export function makeMoney(code: CurrencyCode, ratePerBch: number | null, opts: {
     code,
     px: p => { used = true; return `${fmtFiat(p * perSat, code, 'price')} (${fmtPrice(p)} sats)`; },
     pxShort: p => { used = true; return fmtFiat(p * perSat, code, 'price'); },
-    approx: sats => { used = true; return ` (≈ ${fmtFiat(Number(sats) * perSat, code)})`; },
+    // HTML: "<$0.01" must be escaped, or Telegram rejects the whole message.
+    approx: sats => { used = true; return ` (≈ ${fmtFiat(Number(sats) * perSat, code).replace('<', '&lt;')})`; },
     note: () => (used
       ? `\n\n<i>💱 ${code} at the ${opts.testnet ? 'mainnet ' : ''}BCH rate (1 BCH = ${fmtFiat(ratePerBch, code)})${opts.testnet ? '. Test coins have no real value.' : ''}</i>`
       : ''),

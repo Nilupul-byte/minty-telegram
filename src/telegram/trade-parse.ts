@@ -59,7 +59,27 @@ export function parseLevels(s: string | undefined): number[] | null {
 
 export function fmtPrice(p: number): string {
   if (!Number.isFinite(p)) return '?';
-  return p >= 1 ? p.toPrecision(6).replace(/\.?0+$/, '') : p.toPrecision(4);
+  return p >= 1 ? p.toPrecision(6).replace(/\.?0+$/, '') : fmtSmall(p);
+}
+
+const SUBSCRIPT = '₀₁₂₃₄₅₆₇₈₉';
+/**
+ * A number below 1 with 4 significant digits, never "e-7": up to 3 zeros after
+ * the point are written out (0.0002462), more become a subscript count
+ * (0.0₆1234 = 0.0000001234), the way trading screens show tiny prices.
+ */
+export function fmtSmall(x: number): string {
+  if (!Number.isFinite(x)) return '?';
+  if (x === 0) return '0';
+  if (x < 0) return `-${fmtSmall(-x)}`;
+  const [mant, e] = x.toExponential(3).split('e');
+  const exp = Number(e);
+  if (exp >= 0) return x.toPrecision(4).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+  const digits = mant.replace('.', '').replace(/0+$/, '') || '0';
+  const zeros = -exp - 1;
+  return zeros <= 3
+    ? `0.${'0'.repeat(zeros)}${digits}`
+    : `0.0${[...String(zeros)].map(c => SUBSCRIPT[Number(c)]).join('')}${digits}`;
 }
 
 export function fmtBch(sats: bigint): string {

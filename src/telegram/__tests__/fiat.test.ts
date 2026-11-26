@@ -57,7 +57,10 @@ describe('fiat rates', () => {
 describe('formatting', () => {
   it('formats big and tiny amounts per currency', () => {
     // Prices: 4 significant digits (token prices are tiny).
-    expect(fmtFiat(0.0000246123, 'USD', 'price')).toBe('$0.00002461');
+    expect(fmtFiat(0.000246123, 'USD', 'price')).toBe('$0.0002461');
+    // 4+ zeros after the point: a subscript count, never "e-7".
+    expect(fmtFiat(0.0000246123, 'USD', 'price')).toBe('$0.0₄2461');
+    expect(fmtFiat(1.234e-7, 'USD', 'price')).toBe('$0.0₆1234');
     expect(fmtFiat(1.23456, 'EUR', 'price')).toBe('€1.235');
     expect(fmtFiat(3_941.2, 'ARS', 'price')).toBe('AR$3,941.20');
     // Amounts: 2 decimals (JPY 0), "<$0.01" below a cent.
@@ -73,9 +76,11 @@ describe('formatting', () => {
   it('Money: fiat with sats kept, a footer note only when fiat was shown, BCH mode unchanged', () => {
     const usd = makeMoney('USD', 200, { testnet: true });
     expect(usd.note()).toBe('');
-    expect(usd.px(11.9148)).toBe('$0.00002383 (11.9148 sats)');
-    expect(usd.pxShort(11.9148)).toBe('$0.00002383');
+    expect(usd.px(11.9148)).toBe('$0.0₄2383 (11.9148 sats)');
+    expect(usd.pxShort(11.9148)).toBe('$0.0₄2383');
     expect(usd.approx(100_000n)).toBe(' (≈ $0.20)');
+    // Below a cent: HTML-escaped, or Telegram rejects the message (MINTY panel bug, 2026-11-26).
+    expect(usd.approx(1n)).toBe(' (≈ &lt;$0.01)');
     expect(usd.note()).toContain('USD at the mainnet BCH rate (1 BCH = $200.00). Test coins have no real value.');
     const bch = makeMoney('BCH', null, { testnet: true });
     expect([bch.px(11.9148), bch.approx(1n), bch.note()]).toEqual(['11.9148 sats', '', '']);

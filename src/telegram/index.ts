@@ -24,7 +24,7 @@ import {
   createTelegramOrder, listTelegramOrders, cancelTelegramOrders, openTelegramOrders, closingTelegramOrders, updateTelegramOrder,
   listWallets, getWallet, activeWallet, addWallet, archiveWallet, getUserSettings, updateUserSettings,
 } from '../db/index.js';
-import { sendPanel, editPanel, answerCallback, deletePanel } from './api.js';
+import { sendPanel, editPanel, answerCallback, deletePanel, sendPhoto, editPhoto } from './api.js';
 import { guardrailsToJson } from '../vault/presets.js';
 import type { UiDeps } from './ui.js';
 import { StatsService, holdingsVia } from '../stats/service.js';
@@ -179,6 +179,7 @@ const tradeDeps: TradeDeps | null = market && vaultService ? {
   quote,
   tokenInfo: c => market.tokenInfo(c),
   tokenMeta: c => market.meta(c),
+  priceHistory: (c, r) => market.priceHistory(c, r),
   vaultCoins: async v => {
     const lock = cashAddressToLockingBytecode(vaultService!.addresses(v).address);
     if (typeof lock === 'string') throw new Error(lock);
@@ -197,7 +198,7 @@ function uiDeps(dry: boolean): UiDeps | undefined {
     fiat: rateFeed,
     io: dry
       ? { send: log('send'), edit: async () => { console.log('[telegram] DRY RUN ui edit'); }, answer: async () => undefined, sendDocument: async () => { console.log('[telegram] DRY RUN ui document'); } }
-      : { send: (c, h, o) => sendPanel(c, h, o), edit: (c, m, h, o) => editPanel(c, m, h, o), answer: answerCallback, sendDocument, remove: deletePanel },
+      : { send: (c, h, o) => sendPanel(c, h, o), edit: (c, m, h, o) => editPanel(c, m, h, o), answer: answerCallback, sendDocument, remove: deletePanel, sendPhoto, editPhoto },
     wallets: {
       list: listWallets, get: getWallet, active: activeWallet, add: addWallet, archive: archiveWallet,
       settings: getUserSettings, updateSettings: updateUserSettings,

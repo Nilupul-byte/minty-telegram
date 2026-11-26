@@ -73,6 +73,14 @@ One process = one network. `src/network.ts` holds the gate and the labels:
 - Everything internal is in raw token units (pool math, orders, triggers, the signer). Screens show whole tokens and prices per whole token using the token's published decimals (`market.meta()`: Cauldron indexer BCMR, cached 24 h, 0 when unknown). Typed inputs that are absolute (`/limit … @price`, "withdraw some tokens") are converted back to raw.
 - Token icons are **Telegram custom emoji** (inline, icon-sized, `<tg-emoji>`; bots may send them since Bot API 9.4, **only if the bot's owner account has Telegram Premium**: without it Telegram shows the 🪙 fallback, as on @BCHMintyBot as of 2026-11-22). `scripts/token-emoji.ts` turns the reviewed tokens' BCMR icons (https or ipfs:// via public gateways, raster only, max 4 MB) into 100x100 PNGs in the set `minty_tokens_by_<bot>` owned by the operator's Telegram account, and writes the ids to `src/telegram/token-emoji.json` (per network, committed). Tokens without one show 🪙. Re-run it when the list changes: `npm i --no-save sharp@0.35.5 && DOTENV_CONFIG_PATH=.env.mainnet npx tsx scripts/token-emoji.ts --owner <telegram id>` (sharp is deliberately not a project dependency, so it never ships in the deploy).
 - The 12 reviewed tokens' pool lists, pool reads and metadata are refreshed every 2 min in the background (see Speed below).
+- Prices print with 4 significant digits and never in e-notation: up to 3 zeros after the point are written out (`0.0002462`), more become a subscript count (`0.0₆1234` = 0.0000001234). One helper, `fmtSmall` (`trade-parse.ts`), for sats and fiat.
+- Panels are Telegram HTML: any text with `<` must be escaped. Fiat amounts under a cent read `<$0.01`, so `Money.approx` escapes it (unescaped, Telegram rejected every screen holding a sub-cent amount, e.g. the MINTY panel, 2026-11-26).
+
+## 📊 Price charts
+
+- `📊 Chart` on the token panel sends a picture message with `24h / 7d / 30d` (redraw in place via `editMessageMedia`) and `✕ Close`. The panel keeps its auto-refresh.
+- History: Cauldron's indexer `/price/<id>/history` (average sats per raw unit per step: 15 min / 1 h / 4 h), cached 5 min per token and range; steps without trades carry the last price. The live pool price closes the line. Chipnet's indexer has no history for TEST, so chipnet says "No price history".
+- Drawn as SVG (`src/telegram/chart.ts`), no text in the image (no fonts needed on the server); the caption has price, change, high, low in the user's currency. PNG via `@resvg/resvg-js` (bot only, loaded on first chart). Display only: nothing feeds a trade.
 
 ## Speed (shared pool reads)
 
