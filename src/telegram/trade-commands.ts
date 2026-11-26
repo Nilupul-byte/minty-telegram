@@ -14,7 +14,7 @@
 //   /orders, /cancel <n|all>       (n = the user's own order number, see db num)
 import type { Pool } from '../vault/vendor/pools.js';
 import type { Wallet } from '../vault/wallet-record.js';
-import { afterFee, platformFeeBps, sellQuote, sellSizes, TRADE_FEE_RESERVE, type ChainCoin, type TokenInfo, type TokenMeta, type ChartRange, type PricePoint } from '../vault/market.js';
+import { afterFee, platformFeeBps, sellQuote, sellSizes, TRADE_FEE_RESERVE, type ChainCoin, type TokenInfo, type TokenMeta, type ChartRange, type PricePoint, type PoolFee } from '../vault/market.js';
 import { TOKEN_COIN_SATS } from '../vault/vendor/wallet.js';
 import type { OrderCoin } from '../signer/orders.js';
 import type { Money } from './fiat.js';
@@ -62,7 +62,7 @@ export interface TradeDeps {
    */
   price(category: string, mode?: 'fresh' | 'display'): Promise<{ price: number; pool: Pool; pools?: Pool[] } | null>;
   /** Routed quote across the pools (see vault/market.ts quote()). */
-  quote(pools: Pool | Pool[], side: 'buy' | 'sell', amount: bigint): { out: bigint; fee?: bigint; priceBefore: number; priceAfter: number; venue?: string; legs?: number };
+  quote(pools: Pool | Pool[], side: 'buy' | 'sell', amount: bigint): { out: bigint; fee?: bigint; priceBefore: number; priceAfter: number; venue?: string; legs?: number; poolFees?: PoolFee[] };
   /** Optional token facts for the trade panel (indexer). */
   tokenInfo?(category: string): Promise<TokenInfo | null>;
   /** Display decimals + icon (published token metadata; decimals 0 when unknown). */

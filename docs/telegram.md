@@ -76,6 +76,8 @@ One process = one network. `src/network.ts` holds the gate and the labels:
 - Prices print with 4 significant digits and never in e-notation: up to 3 zeros after the point are written out (`0.0002462`), more become a subscript count (`0.0₆1234` = 0.0000001234). One helper, `fmtSmall` (`trade-parse.ts`), for sats and fiat.
 - Panels are Telegram HTML: any text with `<` must be escaped. Fiat amounts under a cent read `<$0.01`, so `Money.approx` escapes it (unescaped, Telegram rejected every screen holding a sub-cent amount, e.g. the MINTY panel, 2026-11-26).
 
+- Panel DEX / pool fee / cost lines come from the real pools (`poolFee`, read from each pool's script): DEX = every venue the token has pools on; fee = the pools the 0.005 BCH sample buy routes through (a range like `0.01-0.3%` when they differ). Before 2026-11-26 they were fixed text ("Cauldron V2", 0.3%) and contradicted the Route line for Guanaco-routed tokens like PUSD.
+
 ## 📊 Price charts
 
 - `📊 Chart` on the token panel sends a picture message with `24h / 7d / 30d` (redraw in place via `editMessageMedia`) and `✕ Close`. The panel keeps its auto-refresh.

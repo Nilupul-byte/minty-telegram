@@ -20,7 +20,7 @@ import type { Wallet, WalletJson } from '../vault/wallet-record.js';
 import type { VaultBalance, AddressCheck } from '../vault/service.js';
 import type { TradeDeps } from './trade-commands.js';
 import { DEFAULT_SLIPPAGE_BPS, ORDER_TTL_DAYS, MAX_OPEN_ORDERS, explainFailure, orderLine, placeOnchainOrder, tokenCoins } from './trade-commands.js';
-import { sellQuote, CHART_RANGES, type ChartRange } from '../vault/market.js';
+import { poolFee, sellQuote, CHART_RANGES, type ChartRange, type PoolFee } from '../vault/market.js';
 import { chartPng, chartStats } from './chart.js';
 import { CURRENCIES, isCurrency, makeMoney, type CurrencyCode, type Money } from './fiat.js';
 import type { TradeRequest } from '../signer/policy.js';
@@ -376,24 +376,29 @@ async function tokenScreen(d: UiDeps, userId: number): Promise<Screen> {
   const pct = (x: number | null | undefined) => (x === null || x === undefined ? '?' : `${x > 0 ? '+' : ''}${x.toFixed(1)}%`);
   const indexed = !!info && info.poolCount > 0;
   const liquidity = (indexed ? info!.liquiditySats : p.pool.utxo.satoshis) * 2n;
+  // Sample buy (no chain read): its route says which pools and fees a trade really uses.
+  const q = (() => { try { return d.trade.quote(p.pools ?? p.pool, 'buy', QUICK_BUYS[1]); } catch { return null; } })();
+  const allFees = (p.pools ?? [p.pool]).flatMap(x => { try { return [poolFee(x)]; } catch { return []; } });
+  const venues = [...new Set(allFees.map(f => f.kind))].sort().map(k => (k === 'cauldron' ? 'Cauldron V2' : 'Guanaco'));
+  const feeText = feeRange(q?.poolFees?.length ? q.poolFees : allFees);
 
   // Card: header
   let html = `${tokenEmoji(category)} <b>${esc(name)}</b>${info?.name && info.symbol && info.name !== info.symbol ? ` | ${esc(info.name)}` : ''} / <b>${U()}</b>\n<code>${category}</code>`;
 
   // Pool Info
   html += `\n\n<b>Pool Info</b>`;
-  html += `\n🏦 DEX: <b>Cauldron V2</b> ✅`;
+  html += `\n🏦 DEX: <b>${venues.length ? venues.join(' + ') : 'Cauldron V2'}</b> ✅`;
   html += `\n💵 Price: <b>${m.px(perWholeToken(p.price, dec))}</b>${info && (info.change24hPct !== null || info.change7dPct !== null) ? ` | 24h <b>${pct(info.change24hPct)}</b> | 7d <b>${pct(info.change7dPct)}</b>` : ''}`;
   html += `\n💧 Liq: <b>${bchShort(liquidity)} ${U()}</b>${m.approx(liquidity)}${indexed ? ` | ${info!.poolCount} pool${info!.poolCount === 1 ? '' : 's'}` : ' | on-chain, not yet on Cauldron'}`;
   if (info?.listedAt) {
     const days = Math.max(0, Math.floor(((d.now?.() ?? Date.now()) - info.listedAt) / 86_400_000));
     html += `\n🕒 Listed: <b>${days === 0 ? 'today' : `${days}d ago`}</b>`;
   }
-  html += `\n⚖️ Cost: B <b>~1.4k sats</b> | S <b>~1.4k sats</b> + 0.3%`;
+  html += `\n⚖️ Cost: B <b>~1.4k sats</b> | S <b>~1.4k sats</b> + ${feeText}`;
 
   // Token Info: true for every CashToken by protocol (no token contract)
   html += `\n\n<b>Token Info</b>`;
-  html += `\n🧾 Pool fee: <b>0.3%</b>`;
+  html += `\n🧾 Pool fee: <b>${feeText}</b>`;
   html += `\n💸 Tax: B <b>0%</b> | S <b>0%</b> | T <b>0%</b>`;
   html += `\n🧊 Freeze / blacklist: <b>impossible</b>`;
   html += `\n🏷 Metadata: ${info?.name || info?.symbol ? '<b>BCMR</b> ✅' : '<b>none</b> ⚠️ check the id'}`;
@@ -414,11 +419,10 @@ async function tokenScreen(d: UiDeps, userId: number): Promise<Screen> {
   const held = b ? heldOf(b, category) : 0n;
   const heldValue = held ? BigInt(Math.floor(Number(held) * p.price)) : 0n;
   html += `\n\n💼 <b>${esc(w.label)}</b> ${b ? `${bchShort(b.sats)} ${U()}` : '?'} | <b>${fmtTokens(held, dec)}</b> ${esc(name)}${held ? ` ≈ ${bchShort(heldValue)} ${U()}${m.approx(heldValue)}` : ''}`;
-  try {
-    const q = d.trade.quote(p.pools ?? p.pool, 'buy', QUICK_BUYS[1]);
+  if (q) {
     const impact = ((q.priceAfter / q.priceBefore) - 1) * 100;
     html += `\n🔎 ${bchShort(QUICK_BUYS[1])} ${U()} → ≈ <b>${fmtTokens(q.out, dec)}</b> ${esc(name)} | impact <b>${impact.toFixed(1)}%</b>${impact >= 5 ? ' ⚠️' : ''}${q.venue ? `\n🧭 Route: ${esc(q.venue)}` : ''}${q.fee ? ` · Minty fee 1%` : ''}`;
-  } catch { /* pool too small for a quote */ }
+  }
   // Buys spend BCH-only coins (a coin holds BCH + at most one token).
   const free = coins.filter(c => !c.token).reduce((t, c) => t + c.satoshis, 0n);
   if (b && b.sats > 0n && free < QUICK_BUYS[0] + 5_000n) {
@@ -439,6 +443,15 @@ async function tokenScreen(d: UiDeps, userId: number): Promise<Screen> {
   kb.push([btn('📊 Chart', 'c:1d'), btn('🎯 Limit / TP / SL', 'l')]);
   kb.push(navRow());
   return { html, keyboard: kb };
+}
+
+/** "0.3%" when every pool charges the same, else "0.01-0.3%". Fees come from the pool scripts. */
+function feeRange(fees: PoolFee[]): string {
+  if (!fees.length) return '0.3%';
+  const pcts = fees.map(f => f.pct);
+  const fmt = (x: number) => `${+x.toFixed(3)}`;
+  const lo = Math.min(...pcts), hi = Math.max(...pcts);
+  return lo === hi ? `${fmt(lo)}%` : `${fmt(lo)}-${fmt(hi)}%`;
 }
 
 const RANGE_LABEL: Record<ChartRange, string> = { '1d': '24h', '7d': '7d', '30d': '30d' };

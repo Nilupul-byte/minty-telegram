@@ -15,7 +15,7 @@
 import type { ElectrumNetworkProvider, Utxo } from 'cashscript';
 import { SteadyElectrumProvider } from './electrum.js';
 import { binToHex, hexToBin, sha256 } from '@bitauth/libauth';
-import { guanacoRedeemScript, poolLabel, poolLock, poolRedeemScript, spotPrice, type Pool } from './vendor/pools.js';
+import { guanacoRedeemScript, poolLabel, poolLock, poolModel, poolRedeemScript, spotPrice, type Pool, type PoolKind } from './vendor/pools.js';
 import { bestRoute, type Route } from './vendor/router.js';
 import { CAULDRON_INDEXER, cauldronPoolScripts, discoverPoolScripts, type PoolScriptRef } from './vendor/discovery.js';
 import type { Network } from '../network.js';
@@ -420,6 +420,15 @@ export interface Quote {
   /** e.g. "Cauldron" or "Cauldron 62% + Guanaco 0.05% 38%". */
   venue: string;
   legs: number;
+  /** Each pool's own fee (Cauldron 0.3%, Guanaco 0.01% to 1%), one per pool used. */
+  poolFees: PoolFee[];
+}
+
+export interface PoolFee { kind: PoolKind; pct: number }
+/** A pool's trading fee in %, from its script (what the pool contract enforces). */
+export function poolFee(pool: Pool): PoolFee {
+  const m = poolModel(pool);
+  return { kind: m.kind, pct: (Number(m.feeNum) / Number(m.feeDen)) * 100 };
 }
 
 /** "Cauldron 62% + Guanaco 0.05% 38%" (pools of the same venue merged). */
@@ -452,7 +461,7 @@ export function quote(pools: Pool | Pool[], side: 'buy' | 'sell', amount: bigint
   const fee = raw >= 546n ? raw : 0n;
   const out = side === 'buy' ? r.out : r.out - fee - SELL_FEE_EST;
   return {
-    out, fee, venue: describeRoute(r), legs: r.legs.length,
+    out, fee, venue: describeRoute(r), legs: r.legs.length, poolFees: r.legs.map(l => poolFee(l.pool)),
     priceBefore: side === 'buy' ? Math.min(...before) : Math.max(...before),
     priceAfter: side === 'buy' ? Math.max(...after) : Math.min(...after),
   };

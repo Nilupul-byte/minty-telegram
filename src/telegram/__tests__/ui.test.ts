@@ -498,3 +498,24 @@ describe('Buy list', () => {
     expect(buttons(w.edits.at(-1))).toContain('TEST · 500 sats');
   });
 });
+
+describe('pool fees on the panel come from the real pools', () => {
+  it('Cauldron only: 0.3%; a cheaper Guanaco pool on the route: its fee and both DEXes', async () => {
+    const w = world();
+    await say(w.d, TEST);
+    let panel = w.sent.at(-1)!.html;
+    expect(panel).toContain('DEX: <b>Cauldron V2</b>');
+    expect(panel).toContain('Pool fee: <b>0.3%</b>');
+
+    // Add a deep Guanaco 0.01% pool (level 0): the sample buy routes through it.
+    const { guanacoRedeemScript } = await import('../../vault/vendor/pools.js');
+    const cauldron = (await w.d.trade.price(TEST))!.pool;
+    const guanaco: Pool = { ownerPkh: new Uint8Array(20), redeemScript: guanacoRedeemScript(new Uint8Array(20), 0), utxo: { txid: '22'.repeat(32), vout: 0, satoshis: 50_000_000n, token: { category: TEST, amount: 10_000_000n } } };
+    w.d.trade.price = async c => (c === TEST ? { price: 5, pool: guanaco, pools: [guanaco, cauldron] } : null);
+    await say(w.d, TEST);
+    panel = w.sent.at(-1)!.html;
+    expect(panel).toContain('DEX: <b>Cauldron V2 + Guanaco</b>');
+    expect(panel).toContain('Pool fee: <b>0.01%</b>');
+    expect(panel).toContain('+ 0.01%');
+  });
+});
