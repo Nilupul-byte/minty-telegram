@@ -74,7 +74,11 @@ function world() {
         settings = { ...settings, active_wallet_id: w.id, withdraw_address: r.withdraw_address };
         return w;
       },
-      archive: (_u, id) => { const w = wallets.find(x => x.id === id); if (w) w.archived = 1; },
+      archive: (_u, id) => { const w = wallets.find(x => x.id === id); if (w) w.archived = 1; return true; },
+      orderFunds: (_u, id) => {
+        const held = orders.filter(o => (o.wallet_id === id || o.wallet_id == null) && o.onchain && o.onchain !== '[]');
+        return { open: held.filter(o => o.status === 'open').length, returning: held.filter(o => o.status !== 'open' && o.status !== 'filled').length };
+      },
       settings: () => settings,
       updateSettings: (_u, p) => { settings = { ...settings, ...p }; },
     },
@@ -198,6 +202,29 @@ describe('home and wallet creation', () => {
     await tap(w.d, 'w:u');
     expect(w.created[0]).toMatchObject({ maxLossPerWindowSats: 5_000_000n, maxTradeLossSats: 1_000_000n, allowAnyToken: true, maxSellBps: 10_000n, maxTradesPerWindow: 20n });
     expect(w.wallets[0].preset).toBe('custom');
+  });
+});
+
+describe('archive', () => {
+  it('refuses while funds sit in an order (open, or cancelled and not yet returned)', async () => {
+    const w = world();
+    w.d.wallets.updateSettings(USER, { withdraw_address: ADDR });
+    await tap(w.d, 'w:nd');
+    await tap(w.d, 'w:u');
+    const id = w.wallets[0].id;
+    w.d.vault.balance = async () => ({ utxoCount: 0, sats: 0n, tokens: [] });
+    const order = { user_id: USER, chat_id: USER, wallet_id: id, side: 'buy' as const, category: TEST, amount: '100000', trigger_price: 1, direction: 'below' as const, ref_price: 2, slippage_bps: 0, kind: 'limit' as const, onchain: '[{"side":"buy","satoshis":"100000"}]', expires_at: new Date(Date.now() + 86_400_000).toISOString() };
+    w.d.trade.orders.create(order);
+    await tap(w.d, `w:z:${id}`);
+    expect(w.wallets[0].archived).toBe(0);
+    expect(w.answers.at(-1)).toContain('Cancel its open orders first');
+    w.orders[0].status = 'cancelled'; // coins not back yet
+    await tap(w.d, `w:z:${id}`);
+    expect(w.wallets[0].archived).toBe(0);
+    expect(w.answers.at(-1)).toContain('still coming back');
+    w.orders[0].onchain = '[]'; // returned by the watcher
+    await tap(w.d, `w:z:${id}`);
+    expect(w.wallets[0].archived).toBe(1);
   });
 });
 

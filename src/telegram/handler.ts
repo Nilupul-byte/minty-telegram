@@ -38,7 +38,9 @@ export interface HandlerDeps {
     sendDocument(chatId: number, filename: string, content: string, caption: string): Promise<void>;
     /** Trading (quotes, signer, orders). Absent = /buy and /sell say "not built yet". */
     trade?: TradeDeps;
-    userVault?(userId: number): UserVault | null;
+    userVault?(userId: number, walletId?: number | null): UserVault | null;
+    /** The active wallet's id: text-command orders are tied to it, so switching wallets never redirects them. */
+    activeWalletId?(userId: number): number | null;
   };
   /** Button UI (Smart Wallets). Absent = text commands only. */
   ui?: UiDeps;
@@ -126,8 +128,10 @@ async function runVaultCommand(deps: HandlerDeps, msg: TgMessage, command: strin
   return enqueueForUser(userId, async () => {
     try {
       if (!deps.dryRun) await deps.typing(msg.chat.id);
+      // One wallet for the whole command: the quote, the placement and the order row.
+      const activeId = v.activeWalletId?.(userId) ?? null;
       const r = v.trade && v.userVault && TRADE_COMMANDS.has(command)
-        ? { text: await handleTradeCommand(v.trade, { userId, chatId: msg.chat.id, command, args, vault: v.userVault(userId) }) }
+        ? { text: await handleTradeCommand(v.trade, { userId, chatId: msg.chat.id, command, args, walletId: activeId, vault: v.userVault(userId, activeId) }) }
         : await handleVaultCommand(v.ops, v.store, { userId, command, args });
       await reply(deps, msg, r.text);
       if (r.document) {

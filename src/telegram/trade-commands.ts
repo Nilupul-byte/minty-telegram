@@ -180,7 +180,7 @@ function tradeDoneText(book: TokenBook, r: Extract<TradeResult, { ok: true }>, d
 }
 
 export async function handleTradeCommand(
-  deps: TradeDeps, ctx: { userId: number; chatId: number; command: string; args: string; vault: UserVault | null },
+  deps: TradeDeps, ctx: { userId: number; chatId: number; command: string; args: string; vault: UserVault | null; walletId?: number | null },
 ): Promise<string> {
   const now = deps.now?.() ?? Date.now();
   const a = ctx.args.trim().split(/\s+/).filter(Boolean);
@@ -271,7 +271,7 @@ Send /confirm within 2 minutes to sell.`;
   // Orders: /limit, /dip, /tp (/stop is retired and answers with a short note)
   if (deps.orders.list(ctx.userId, 'open').length >= MAX_OPEN_ORDERS) return `You have ${MAX_OPEN_ORDERS} open orders, the maximum. Cancel some first.`;
   const expires = new Date(now + ORDER_TTL_DAYS * 86_400_000).toISOString();
-  const base = { user_id: ctx.userId, chat_id: ctx.chatId, expires_at: expires };
+  const base = { user_id: ctx.userId, chat_id: ctx.chatId, wallet_id: ctx.walletId ?? null, expires_at: expires };
 
   // Limit buys and take-profits are ON-CHAIN: the funds move into an order coin
   // whose contract only releases them at your price (or back to you on cancel).

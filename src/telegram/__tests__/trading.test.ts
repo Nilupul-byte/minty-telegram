@@ -133,6 +133,14 @@ describe('trade commands', () => {
     expect(orders.at(-1)!.trigger_price).toBeCloseTo(4); // what the watcher compares with pool prices
   });
 
+  it('text-command orders are tied to the wallet they were placed from', async () => {
+    const { deps, orders } = makeDeps();
+    await handleTradeCommand(deps, { userId: 1, chatId: 1, command: 'limit', args: 'buy TEST 0.001 -10%', vault, walletId: 3 });
+    await handleTradeCommand(deps, { userId: 1, chatId: 1, command: 'tp', args: 'TEST 25% 25,50', vault, walletId: 3 });
+    expect(orders.length).toBe(3);
+    expect(orders.every(o => o.wallet_id === 3)).toBe(true);
+  });
+
   it('/buy quotes, and only /confirm sends the intent to the signer', async () => {
     const { deps, signer } = makeDeps();
     const q = await cmd(deps, 'buy', 'TEST 0.001');

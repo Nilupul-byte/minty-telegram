@@ -51,7 +51,9 @@ export interface UiDeps {
     get(userId: number, id: number): TelegramWalletRow | null;
     active(userId: number): TelegramWalletRow | null;
     add(r: { user_id: number; network: string; withdraw_address: string; vault_address: string; params_json: string; preset: string }): TelegramWalletRow;
-    archive(userId: number, id: number): void;
+    /** false = refused: orders still hold the wallet's funds. */
+    archive(userId: number, id: number): boolean;
+    orderFunds(userId: number, id: number): { open: number; returning: number };
     settings(userId: number): TelegramUserSettings;
     updateSettings(userId: number, patch: Partial<Omit<TelegramUserSettings, 'user_id'>>): void;
   };
@@ -981,7 +983,13 @@ export async function handleUiCallback(d: UiDeps, q: TgCallbackQuery): Promise<v
         const w = d.wallets.get(userId, Number(c));
         if (w) {
           const bal = await d.vault.balance(walletVault(d, w));
-          if (bal.utxoCount === 0) { d.wallets.archive(userId, w.id); toast = `${w.label} archived`; } else { toast = 'Withdraw everything first'; alert = true; }
+          // Order coins are not in the wallet's balance: archiving with any left would strand them (the watcher skips archived wallets).
+          const f = d.wallets.orderFunds(userId, w.id);
+          if (f.open) { toast = 'Cancel its open orders first, then withdraw'; alert = true; }
+          else if (f.returning) { toast = 'Funds from cancelled orders are still coming back. Try again in a minute.'; alert = true; }
+          else if (bal.utxoCount > 0) { toast = 'Withdraw everything first'; alert = true; }
+          else if (d.wallets.archive(userId, w.id)) toast = `${w.label} archived`;
+          else { toast = 'Funds are still in orders'; alert = true; }
         }
         await show(walletsScreen(d, userId));
         break;

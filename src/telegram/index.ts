@@ -22,7 +22,7 @@ import {
   markTelegramUpdateSeen, logTelegramMessage, getRecentTelegramMessages, getTelegramUsage,
   isTelegramChatEnabled, setTelegramChatEnabled, getTelegramVault, createTelegramVault, deleteTelegramVault,
   createTelegramOrder, listTelegramOrders, cancelTelegramOrders, openTelegramOrders, closingTelegramOrders, updateTelegramOrder,
-  listWallets, getWallet, activeWallet, addWallet, archiveWallet, getUserSettings, updateUserSettings, allLiveWallets, retireWallet,
+  listWallets, getWallet, activeWallet, addWallet, archiveWallet, getUserSettings, updateUserSettings, allLiveWallets, retireWallet, walletOrderFunds,
 } from '../db/index.js';
 import { sendPanel, editPanel, answerCallback, deletePanel, sendPhoto, editPhoto } from './api.js';
 import { guardrailsToJson } from '../vault/presets.js';
@@ -178,13 +178,14 @@ export async function handleStatsRequest(pathname: string, res: ServerResponse):
 }
 
 function userVault(userId: number, walletId?: number | null): UserVault | null {
+  if (!vaultService) return null;
   if (walletId) {
     // A named wallet that is gone (archived, retired) is not the active one: never fall back.
     const w = getWallet(userId, walletId);
     return w ? parseWallet(JSON.parse(w.params_json) as WalletJson) : null;
   }
   const row = getTelegramVault(userId);
-  if (!row || !vaultService) return null;
+  if (!row) return null;
   return parseWallet(JSON.parse(row.params_json) as WalletJson);
 }
 
@@ -215,7 +216,7 @@ function uiDeps(dry: boolean): UiDeps | undefined {
       ? { send: log('send'), edit: async () => { console.log('[telegram] DRY RUN ui edit'); }, answer: async () => undefined, sendDocument: async () => { console.log('[telegram] DRY RUN ui document'); } }
       : { send: (c, h, o) => sendPanel(c, h, o), edit: (c, m, h, o) => editPanel(c, m, h, o), answer: answerCallback, sendDocument, remove: deletePanel, sendPhoto, editPhoto },
     wallets: {
-      list: listWallets, get: getWallet, active: activeWallet, add: addWallet, archive: archiveWallet,
+      list: listWallets, get: getWallet, active: activeWallet, add: addWallet, archive: archiveWallet, orderFunds: walletOrderFunds,
       settings: getUserSettings, updateSettings: updateUserSettings,
     },
     vault: {
@@ -281,7 +282,7 @@ function vaultDeps(): HandlerDeps['vault'] {
     },
     store: { get: getTelegramVault, create: createTelegramVault, remove: deleteTelegramVault },
     sendDocument,
-    ...(tradeDeps ? { trade: tradeDeps, userVault } : {}),
+    ...(tradeDeps ? { trade: tradeDeps, userVault, activeWalletId: (u: number) => activeWallet(u)?.id ?? null } : {}),
   };
 }
 

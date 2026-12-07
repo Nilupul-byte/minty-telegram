@@ -44,3 +44,39 @@ describe('retiring wallets from an older contract version', () => {
     expect(db.activeWallet(U)?.id).toBe(fresh.id);
   });
 });
+
+describe('archiving never strands order coins', () => {
+  const U2 = 4004;
+  const order = (walletId: number | null, onchain = JSON.stringify([{ txid: 'cd'.repeat(32), vout: 2 }])) => ({
+    user_id: U2, chat_id: U2, side: 'buy' as const, category: TEST, amount: '1000', trigger_price: 1, direction: 'below' as const, ref_price: 2,
+    slippage_bps: 0, kind: 'limit' as const, expires_at: new Date(Date.now() + 86_400_000).toISOString(), wallet_id: walletId, onchain,
+  });
+
+  it('refuses while an order holds coins (open or returning), then archives once they are back', () => {
+    const w = db.addWallet({ user_id: U2, network: 'chipnet', withdraw_address: 'bchtest:qu', vault_address: 'bchtest:p-a', params_json: current, preset: 'default' });
+    const num = db.createTelegramOrder(order(w.id));
+    expect(db.walletOrderFunds(U2, w.id)).toEqual({ open: 1, returning: 0 });
+    expect(db.archiveWallet(U2, w.id)).toBe(false);
+    expect(db.deleteTelegramVault(U2)).toBe(false); // /vault reset takes the same guard
+    db.cancelTelegramOrders(U2, num);
+    expect(db.walletOrderFunds(U2, w.id)).toEqual({ open: 0, returning: 1 });
+    expect(db.archiveWallet(U2, w.id)).toBe(false);
+    const id = db.listTelegramOrders(U2, 'all')[0].id;
+    db.updateTelegramOrder(id, { onchain: '[]' });
+    expect(db.archiveWallet(U2, w.id)).toBe(true);
+  });
+
+  it('an order with no wallet id (older text commands) blocks every wallet', () => {
+    const w = db.addWallet({ user_id: U2, network: 'chipnet', withdraw_address: 'bchtest:qu', vault_address: 'bchtest:p-b', params_json: current, preset: 'default' });
+    db.createTelegramOrder(order(null));
+    expect(db.archiveWallet(U2, w.id)).toBe(false);
+  });
+
+  it('an order placed after its wallet was archived brings the wallet back', () => {
+    const w = db.addWallet({ user_id: 5005, network: 'chipnet', withdraw_address: 'bchtest:qu', vault_address: 'bchtest:p-c', params_json: current, preset: 'default' });
+    expect(db.archiveWallet(5005, w.id)).toBe(true);
+    expect(db.getWallet(5005, w.id)).toBeNull();
+    db.createTelegramOrder({ ...order(w.id), user_id: 5005, chat_id: 5005 });
+    expect(db.getWallet(5005, w.id)?.id).toBe(w.id);
+  });
+});

@@ -50,7 +50,7 @@ function deps(): UiDeps {
       remove: async () => undefined,
     },
     wallets: {
-      list: db.listWallets, get: db.getWallet, active: db.activeWallet, add: db.addWallet, archive: db.archiveWallet,
+      list: db.listWallets, get: db.getWallet, active: db.activeWallet, add: db.addWallet, archive: db.archiveWallet, orderFunds: db.walletOrderFunds,
       settings: db.getUserSettings, updateSettings: db.updateUserSettings,
     },
     vault: {

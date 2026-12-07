@@ -207,7 +207,31 @@ export function addWallet(r: { user_id: number; network: string; withdraw_addres
   return getWallet(r.user_id, id)!;
 }
 
-export function archiveWallet(userId: number, id: number): void {
+/**
+ * Orders still holding a wallet's funds on-chain: open ones, and closed ones
+ * whose coins the watcher has not returned yet. Orders without a wallet id
+ * (text commands before 2026-12-08) count for every wallet: we can't tell whose they are.
+ */
+export function walletOrderFunds(userId: number, walletId: number): { open: number; returning: number } {
+  const r = db.prepare(`SELECT SUM(status = 'open') AS open, SUM(status != 'open') AS back FROM telegram_orders
+    WHERE user_id = ? AND (wallet_id = ? OR wallet_id IS NULL) AND status IN ('open', 'cancelled', 'expired', 'failed')
+    AND onchain IS NOT NULL AND onchain != '[]'`).get(userId, walletId) as { open: number | null; back: number | null };
+  return { open: r.open ?? 0, returning: r.back ?? 0 };
+}
+
+/**
+ * Archives a wallet, unless orders still hold its funds: the watcher skips
+ * archived wallets, so their order coins would never fill or come back.
+ * Returns false (and changes nothing) in that case.
+ */
+export function archiveWallet(userId: number, id: number): boolean {
+  const f = walletOrderFunds(userId, id);
+  if (f.open + f.returning > 0) return false;
+  forceArchive(userId, id);
+  return true;
+}
+
+function forceArchive(userId: number, id: number): void {
   db.prepare('UPDATE telegram_wallets SET archived = 1 WHERE id = ? AND user_id = ?').run(id, userId);
   if (getUserSettings(userId).active_wallet_id === id) updateUserSettings(userId, { active_wallet_id: null });
 }
@@ -225,7 +249,7 @@ export function allLiveWallets(): TelegramWalletRow[] {
  * them because the wallet is gone.
  */
 export function retireWallet(userId: number, id: number): number {
-  archiveWallet(userId, id);
+  forceArchive(userId, id);
   return db.prepare("UPDATE telegram_orders SET status = 'cancelled', note = 'wallet retired (older contract version)', updated_at = ? WHERE user_id = ? AND wallet_id = ? AND status = 'open'")
     .run(new Date().toISOString(), userId, id).changes;
 }
@@ -248,9 +272,9 @@ export function createTelegramVault(r: Omit<TelegramVaultRow, 'created_at'>): bo
 }
 
 /** /vault reset (empty wallet only, checked by the caller): archives the active wallet. */
-export function deleteTelegramVault(userId: number): void {
+export function deleteTelegramVault(userId: number): boolean {
   const w = activeWallet(userId);
-  if (w) archiveWallet(userId, w.id);
+  return w ? archiveWallet(userId, w.id) : true;
 }
 
 // telegram_orders (2026-11-17): limit / ladder / stop orders for vault trading.
@@ -322,6 +346,9 @@ export function createTelegramOrder(o: Omit<TelegramOrderRow, 'id' | 'num' | 'st
       INSERT INTO telegram_orders (user_id, chat_id, side, category, amount, trigger_price, direction, ref_price, slippage_bps, kind, created_at, updated_at, expires_at, wallet_id, num, onchain)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(o.user_id, o.chat_id, o.side, o.category, o.amount, o.trigger_price, o.direction, o.ref_price, o.slippage_bps, o.kind, now, now, o.expires_at, o.wallet_id ?? null, num, o.onchain ?? null);
+    // A slow placement can finish after its wallet was archived (the queue watchdog lets the next
+    // job run): bring the wallet back, or the watcher would skip its order coins for good.
+    if (o.wallet_id && o.onchain && o.onchain !== '[]') db.prepare('UPDATE telegram_wallets SET archived = 0 WHERE id = ? AND user_id = ?').run(o.wallet_id, o.user_id);
     return num;
   })();
 }

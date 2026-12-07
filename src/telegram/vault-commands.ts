@@ -36,7 +36,8 @@ export interface VaultStore {
   get(userId: number): TelegramVaultRow | null;
   create(row: Omit<TelegramVaultRow, 'created_at'>): boolean;
   /** Chipnet test only. */
-  remove?(userId: number): void;
+  /** false = refused: orders still hold the wallet's funds. */
+  remove?(userId: number): boolean;
 }
 
 export interface VaultReply {
@@ -109,7 +110,7 @@ export async function handleVaultCommand(
         if (!store.remove) return { text: 'Resetting a vault is not available.' };
         const b = await ops.balance(params);
         if (b.utxoCount > 0) return { text: `Your vault isn't empty. Withdraw first (/withdraw confirm), wait for it to go through, then /vault reset.` };
-        store.remove(ctx.userId);
+        if (!store.remove(ctx.userId)) return { text: 'Some of your funds are still in orders. Cancel them (/cancel all), wait a minute for the funds to come back, then withdraw and /vault reset.' };
         return { text: `Vault forgotten (it was empty). Create a new one with /vault ${net().prefix}:your_address` };
       }
       if (row && params) {
