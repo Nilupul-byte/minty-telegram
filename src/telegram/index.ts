@@ -22,7 +22,7 @@ import {
   markTelegramUpdateSeen, logTelegramMessage, getRecentTelegramMessages, getTelegramUsage,
   isTelegramChatEnabled, setTelegramChatEnabled, getTelegramVault, createTelegramVault, deleteTelegramVault,
   createTelegramOrder, listTelegramOrders, cancelTelegramOrders, openTelegramOrders, closingTelegramOrders, updateTelegramOrder,
-  listWallets, getWallet, activeWallet, addWallet, archiveWallet, getUserSettings, updateUserSettings,
+  listWallets, getWallet, activeWallet, addWallet, archiveWallet, getUserSettings, updateUserSettings, allLiveWallets, retireWallet,
 } from '../db/index.js';
 import { sendPanel, editPanel, answerCallback, deletePanel, sendPhoto, editPhoto } from './api.js';
 import { guardrailsToJson } from '../vault/presets.js';
@@ -56,6 +56,18 @@ async function getBot(): Promise<BotIdentity | null> {
   return botLookup;
 }
 
+/** Rule 5: wallets from an older contract version are retired at startup (see retireWallet). */
+export function retireOutdatedWallets(): number {
+  let n = 0;
+  for (const w of allLiveWallets()) {
+    try { parseWallet(JSON.parse(w.params_json) as WalletJson); continue; } catch { /* older contract version */ }
+    const orders = retireWallet(w.user_id, w.id);
+    n++;
+    console.log(`[telegram] retired wallet ${w.id} (${w.label}, user ${w.user_id}): older contract version, ${orders} open order(s) closed; funds stay withdrawable with the keyless rescue`);
+  }
+  return n;
+}
+
 export async function initTelegram(): Promise<void> {
   if (process.env.TELEGRAM_ENABLED !== 'true') {
     console.log('[telegram] Disabled (TELEGRAM_ENABLED != true)');
@@ -67,6 +79,7 @@ export async function initTelegram(): Promise<void> {
   }
   const b = await getBot();
   const dry = resolveDryRun(process.env.DRY_RUN_TELEGRAM);
+  if (vaultConfig) retireOutdatedWallets();
   console.log(`[telegram] Smart Wallets: ${vaultConfig ? `ON (${vaultConfig.network})` : 'off'}`);
   console.log(`[telegram] Trading: ${tradeDeps?.signer ? `ON via signer ${process.env.SIGNER_URL}, ${tokenBook.list.length} token(s)` : 'off (no SIGNER_URL/SIGNER_SHARED_SECRET)'}`);
   if (tradeDeps?.signer) {
@@ -166,8 +179,9 @@ export async function handleStatsRequest(pathname: string, res: ServerResponse):
 
 function userVault(userId: number, walletId?: number | null): UserVault | null {
   if (walletId) {
+    // A named wallet that is gone (archived, retired) is not the active one: never fall back.
     const w = getWallet(userId, walletId);
-    if (w) return parseWallet(JSON.parse(w.params_json) as WalletJson);
+    return w ? parseWallet(JSON.parse(w.params_json) as WalletJson) : null;
   }
   const row = getTelegramVault(userId);
   if (!row || !vaultService) return null;

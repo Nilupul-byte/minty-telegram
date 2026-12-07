@@ -212,6 +212,24 @@ export function archiveWallet(userId: number, id: number): void {
   if (getUserSettings(userId).active_wallet_id === id) updateUserSettings(userId, { active_wallet_id: null });
 }
 
+/** Every wallet not archived, all users (startup checks). */
+export function allLiveWallets(): TelegramWalletRow[] {
+  return db.prepare('SELECT * FROM telegram_wallets WHERE archived = 0 ORDER BY id').all() as TelegramWalletRow[];
+}
+
+/**
+ * A wallet made with an older contract version (rule 5): this code can't read
+ * it (its addresses come from the old bytecode). Archive it and close its open
+ * orders. Funds stay safe on-chain and come out with the keyless rescue; order
+ * coins keep their record (onchain) for a keyless refund, and the watcher skips
+ * them because the wallet is gone.
+ */
+export function retireWallet(userId: number, id: number): number {
+  archiveWallet(userId, id);
+  return db.prepare("UPDATE telegram_orders SET status = 'cancelled', note = 'wallet retired (older contract version)', updated_at = ? WHERE user_id = ? AND wallet_id = ? AND status = 'open'")
+    .run(new Date().toISOString(), userId, id).changes;
+}
+
 // Text-command compatibility (/vault, /deposit, ...): they act on the active wallet.
 export interface TelegramVaultRow {
   user_id: number; network: string; withdraw_address: string; vault_address: string; params_json: string; created_at: string;
