@@ -154,7 +154,7 @@ describe('vault commands', () => {
     ops.budget = async () => ({ sats: 4_000_000n, trades: 97n, resetsAt: 1_800_086_400n });
     const created = await handleVaultCommand(ops, store, { userId: 1, command: 'vault', args: TEST_ADDR });
     expect(created.text).toContain('Trades are instant (0-conf)');
-    expect(JSON.parse(created.document!.content).contract).toBe('MintyVault v1.3');
+    expect(JSON.parse(created.document!.content).contract).toBe('MintyVault v1.4');
     const limits = await handleVaultCommand(ops, store, { userId: 1, command: 'limits', args: '' });
     expect(limits.text).toContain('Guardrails your Smart Wallet enforces');
     expect(limits.text).toContain('Left now: 4,000,000 sats, 97 trades');

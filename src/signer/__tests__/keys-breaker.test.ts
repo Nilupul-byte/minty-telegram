@@ -33,7 +33,7 @@ describe('per-wallet trading keys', () => {
 
   it('signs only for a wallet whose key is the one derived for its own category', () => {
     const mine = { tradingKey: ring.walletPubkey(CAT_A), stateCategory: CAT_A };
-    expect(binToHex(ring.signerFor(mine)!.getPublicKey())).toBe(binToHex(mine.tradingKey));
+    expect(binToHex(ring.signerFor(mine)!.publicKey)).toBe(binToHex(mine.tradingKey));
     expect(ring.signerFor({ tradingKey: ring.walletPubkey(CAT_A), stateCategory: CAT_B })).toBeNull();
     // A wallet on the old shared operator key is no longer ours to trade (dev: current version only).
     const operatorPub = secp256k1.derivePublicKeyCompressed(new Uint8Array(32).fill(7)) as Uint8Array;

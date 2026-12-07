@@ -55,7 +55,7 @@ export function makeKeyRing(opts: { masterHex: string; network: 'chipnet' | 'mai
   };
   const signerFor = (p: { tradingKey: Uint8Array; stateCategory: string }) => {
     const s = derived(p.stateCategory);
-    return binToHex(s.getPublicKey()) === binToHex(p.tradingKey) ? s : null;
+    return binToHex(s.publicKey) === binToHex(p.tradingKey) ? s : null;
   };
-  return { walletPubkey: cat => derived(cat).getPublicKey(), signerFor, controls: p => signerFor(p) !== null };
+  return { walletPubkey: cat => derived(cat).publicKey, signerFor, controls: p => signerFor(p) !== null };
 }

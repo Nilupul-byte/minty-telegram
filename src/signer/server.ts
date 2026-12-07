@@ -21,7 +21,7 @@ import { binToHex, cashAddressToLockingBytecode, decodeTransaction, encodeCashAd
 import { allowlistRoot, DEFAULT_MAX_WITHDRAW_FEE } from '../vault/vendor/allowlist.js';
 import { poolLabel, poolLock, spotPrice, type Pool } from '../vault/vendor/pools.js';
 import { bestRoute } from '../vault/vendor/router.js';
-import { buildGenesis, buildMerge, buildTrade, buildWithdrawAmount, walletContracts, paramsToJson, TOKEN_COIN_SATS, type WalletParams, type WithdrawWhat } from '../vault/vendor/wallet.js';
+import { buildGenesis, buildMerge, buildTrade, buildWithdrawAmount, spendable, walletContracts, paramsToJson, TOKEN_COIN_SATS, type WalletParams, type WithdrawWhat } from '../vault/vendor/wallet.js';
 import { parseWallet } from '../vault/wallet-record.js';
 import { afterFee, LEG_COST, Market, planOrder, platformFeeBps, poolKey, sellSizes, TRADE_FEE_RESERVE, type ChainCoin } from '../vault/market.js';
 import { fundContract, fundLock } from '../vault/wallet-record.js';
@@ -66,13 +66,13 @@ try { allowlists = parseAllowlists(must('SIGNER_ALLOWLIST'), process.env.SIGNER_
 }
 const allowlist = allowlists[0];
 const policy: SignerPolicy = {
-  tradingPubkeyHex: binToHex(signer.getPublicKey()),
+  tradingPubkeyHex: binToHex(signer.publicKey),
   allowlists,
   maxBuySats: BigInt(process.env.SIGNER_MAX_BUY_SATS ?? '1000000'),
   maxTradesPerVaultPerDay: Number(process.env.SIGNER_MAX_TRADES_PER_VAULT_PER_DAY ?? '500'),
   controls: p => keys.controls(p),
 };
-const operatorAddress = (encodeCashAddress({ prefix: NET.prefix, type: 'p2pkh', payload: hash160(signer.getPublicKey()) }) as { address: string }).address;
+const operatorAddress = (encodeCashAddress({ prefix: NET.prefix, type: 'p2pkh', payload: hash160(signer.publicKey) }) as { address: string }).address;
 const operatorLock = (cashAddressToLockingBytecode(operatorAddress) as { bytecode: Uint8Array }).bytecode;
 // Minty's platform fee: PLATFORM_FEE_BPS of the BCH side of every trade, to SIGNER_FEE_ADDRESS
 // (defaults to the operator address). Paid inside the same atomic trade tx.
@@ -393,7 +393,7 @@ async function newVault(req: NewVaultRequest): Promise<{ ok: true; vault: Return
     const biggest = coins.sort((a, b) => Number(b.satoshis - a.satoshis))[0];
     if (!biggest || biggest.satoshis < 4_000n) return { ok: false, code: 'operator_needs_funding', message: `signer operator wallet ${operatorAddress} needs ${NET.unit} to create vaults` };
     const { TransactionBuilder } = await import('cashscript');
-    const tb = new TransactionBuilder({ provider: market.provider }).addInput(asUtxo(biggest), signer.unlockP2PKH()).addOutput({ to: operatorAddress, amount: biggest.satoshis - 500n });
+    const tb = new TransactionBuilder({ provider: market.provider }).addInput(spendable(asUtxo(biggest), operatorLock), signer.unlockP2PKH()).addOutput({ to: operatorAddress, amount: biggest.satoshis - 500n });
     const prepTxid = await market.provider.sendRawTransaction(tb.build());
     market.noteBroadcast(prepTxid, [biggest], [{ vout: 0, lock: operatorLock, satoshis: biggest.satoshis - 500n }]);
     seed = { txid: prepTxid, vout: 0, satoshis: biggest.satoshis - 500n, confirmations: 0 };

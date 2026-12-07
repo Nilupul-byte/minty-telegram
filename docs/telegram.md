@@ -234,13 +234,15 @@ The signer plans the order with `planOrder` (simulated pool states, Minty's fee 
   - PnL is per wallet per token at average cost, with network, DEX and Minty fees included.
   - Open positions are valued at what selling them now would really return (a routed sell quote), not spot × tokens, which overstates big positions.
   - Tokens withdrawn without a sale leave at cost, with no fake loss.
-- **Public page:** `GET /stats` (HTML) and `GET /stats.json` on the bot's web server (both runners), cached 60 s. Layout modeled on agoradex.app/stats:
-  - "Minty, by the numbers" hero with 24H/7D/30D/All toggles, and a KPI strip (volume + average trade, wallets trading + returning, trades buys/sells, new Smart Wallets) with % change vs the previous period;
-  - a daily bar chart (days since launch, 7 to 30) with Volume (buys/sells stacked), Trades, New wallets and, if enabled, Fees tabs;
-  - top tokens (volume, trades buys/sells, traders), "Where trades fill" (share of volume per DEX pool, from the router's per-venue split recorded by the signer), and a live feed of the latest trades (short wallet address, amount, time, explorer link);
-  - a methodology note and a live ticker (24 h volume, block height).
+- **Public page:** `GET /stats` (HTML) and `GET /stats.json` on the bot's web server (both runners), cached 60 s. "Minty's ledger", styled after Minty's own art (navy dot-grid backdrop, mint + cyan, thin "piping" seams like her jacket, monospace numbers); redesigned 2026-11-26 because the earlier version looked generic:
+  - hero: Minty's portrait and a Telegram-style message from her summing up the last 24 h, plus 24H/7D/30D/All toggles; a four-cell readout (volume + average trade, trades buys/sells, traders + returning, new Smart Wallets) with % change vs the previous period;
+  - a daily bar chart (days since launch, 7 to 30) with Volume (buys mint / sells coral, stacked), Trades, New wallets and, if enabled, Fees tabs;
+  - a "Live tape" of the latest trades (one line each: time, BUY/SELL, token icon, short wallet, amount; the row links to the explorer), top tokens (volume, trades, traders, buys/sells), and "Where trades fill" (share of volume per DEX pool, from the router's per-venue split recorded by the signer);
+  - a live ticker (24 h volume, trades, block height).
 
-  The page is self-contained (no external assets), works in light and dark mode and at phone width, and reloads every minute. Minty fee revenue appears only with `STATS_SHOW_REVENUE=true`. The live feed shows shortened wallet addresses, which are public on-chain anyway. Pointing `mintybot.cash` at the bot service gives `mintybot.cash/stats`. Minty fee revenue is computed but kept off the public page.
+  **Images:** Minty's logo (the MINTY token's icon) and token icons come from `assets/` (committed), made once by `scripts/token-icons.ts` from each allowlisted token's BCMR icon. The bot loads them at startup (`src/stats/assets.ts`) and serves `/stats/minty.webp` and `/stats/t/<category>.webp` by exact lookup; it never fetches icon URLs. Tokens without a file show initials. Re-run the script when the allowlist changes. Feed rows in the JSON carry the token `category` for the icon lookup.
+
+  No external scripts or fonts; light and dark mode and phone width work; numbers refresh every minute. Minty fee revenue appears only with `STATS_SHOW_REVENUE=true`. The tape shows shortened wallet addresses, which are public on-chain anyway. Pointing `mintybot.cash` at the bot service gives `mintybot.cash/stats`.
 - **PnL is private, in the bot only** (not on the public page or JSON):
   - **📈 PnL** on the home menu (active wallet) or on any wallet's screen shows that wallet's total (realized + open), then per token: holding, cost, worth now, and realized.
   - Owner-only: wallets are looked up by the requesting user, and a forged id falls back to the user's own wallet.
