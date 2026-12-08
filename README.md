@@ -1,6 +1,6 @@
 # minty-telegram
 
-[![CI](https://github.com/Nilupul-byte/-minty-telegram/actions/workflows/ci.yml/badge.svg)](https://github.com/Nilupul-byte/-minty-telegram/actions/workflows/ci.yml)
+[![CI](https://github.com/Nilupul-byte/minty-telegram/actions/workflows/ci.yml/badge.svg)](https://github.com/Nilupul-byte/minty-telegram/actions/workflows/ci.yml)
 
 Minty's Telegram bot for Bitcoin Cash, live on mainnet as [@BCHMintyBot](https://t.me/BCHMintyBot).
 
@@ -46,19 +46,7 @@ Both default to **chipnet** (the BCH test network). Mainnet needs `SIGNER_NETWOR
 
 For a local webhook, expose port 3000 (for example `cloudflared tunnel --url http://localhost:3000`), set `MINTY_PUBLIC_BASE_URL` to that URL, then run `npm run telegram:setup`. Without the answer service, questions get a short "can't answer right now" reply and trading keeps working.
 
-Never run two signers with the same keys.
-
-### Deploy (Railway)
-
-One project per network, three services each:
-
-| Service | Start | Notes |
-|---|---|---|
-| `signer` | `npm start` | Private network only. Volume `/data` for `SIGNER_LEDGER_FILE` and `SIGNER_BREAKER_FILE`. `SIGNER_HOST=::` |
-| `bot` | `npm start` | Public domain (webhook, `/stats`). Volume `/data` for `BOT_DB_PATH`. `SIGNER_URL=http://signer.railway.internal:3100` |
-| `minty-answer` | from the Minty repo | `MINTY_ANSWER_URL=http://minty-answer.railway.internal:3002` |
-
-`npm start` runs `scripts/start.sh`, which picks the signer or the bot from `RAILWAY_SERVICE_NAME` (`MINTY_ROLE` overrides). Set each service's variables from `.env.signer.example` / `.env.example`, then run `npm run telegram:setup` with the bot's public URL.
+Never run two signers with the same keys. For a hosted setup, see [Deploying](docs/telegram.md#deploying).
 
 ## Layout
 

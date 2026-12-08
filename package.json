@@ -6,7 +6,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Nilupul-byte/-minty-telegram.git"
+    "url": "git+https://github.com/Nilupul-byte/minty-telegram.git"
   },
   "type": "module",
   "scripts": {

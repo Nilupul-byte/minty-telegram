@@ -75,6 +75,15 @@ Limit buys (`/limit buy`, `/dip`, 🟢 Dip) and take-profits (`/limit sell`, `/t
 - **Prompt injection:** the Q&A model has no tools and never touches wallet code.
 - **Known limits:** the breaker can't stop a stolen key used outside the signer; only the wallets' on-chain caps cover that. Losing `SIGNER_MASTER_SECRET` freezes trading (funds stay withdrawable without any key), so back it up offline.
 
+## Deploying
+
+Run the bot and the signer as two services from this repo; `npm start` (`scripts/start.sh`) picks one from `RAILWAY_SERVICE_NAME` or `MINTY_ROLE` (`signer` / `bot`).
+
+- **Signer:** no public address, reachable only by the bot on a private network (`SIGNER_HOST=::` to listen there). Give it persistent storage for `SIGNER_LEDGER_FILE` and `SIGNER_BREAKER_FILE`.
+- **Bot:** a public HTTPS address for the webhook and `/stats`, persistent storage for `BOT_DB_PATH`, and `SIGNER_URL` pointing at the signer's private address.
+- Set the variables from `.env.signer.example` / `.env.example`, then run `npm run telegram:setup` with the bot's public URL.
+- Run one deployment per network, each with its own keys. Never run two signers with the same keys.
+
 ## Operations
 
 - **Go live:** create the bot in BotFather (`/setprivacy` → Disable), set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET` (`openssl rand -hex 32`) and `MINTY_PUBLIC_BASE_URL`, then `npm run telegram:setup` (`--info` shows the pending count and last error). `DRY_RUN_TELEGRAM=true` logs replies instead of sending.
