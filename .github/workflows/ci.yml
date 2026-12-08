@@ -15,7 +15,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Nilupul-byte/minty-vault
-          ref: feat/vault-v0
           path: minty-vault
       - uses: actions/setup-node@v4
         with:
