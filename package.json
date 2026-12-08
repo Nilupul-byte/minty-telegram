@@ -2,7 +2,12 @@
   "name": "minty-telegram",
   "version": "0.1.0",
   "private": true,
-  "description": "Minty's Telegram bot: non-custodial Smart Wallet trading (chipnet), limit orders, public stats. Q&A is answered by the Minty X agent's backend.",
+  "description": "Minty's Telegram bot for Bitcoin Cash: non-custodial Smart Wallets traded with buttons, on-chain limit orders, PnL and a public stats page.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Nilupul-byte/-minty-telegram.git"
+  },
   "type": "module",
   "scripts": {
     "start": "sh scripts/start.sh",

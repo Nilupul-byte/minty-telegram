@@ -242,7 +242,7 @@ export function allLiveWallets(): TelegramWalletRow[] {
 }
 
 /**
- * A wallet made with an older contract version (rule 5): this code can't read
+ * A wallet made with an older contract version: this code can't read
  * it (its addresses come from the old bytecode). Archive it and close its open
  * orders. Funds stay safe on-chain and come out with the keyless rescue; order
  * coins keep their record (onchain) for a keyless refund, and the watcher skips
@@ -277,7 +277,7 @@ export function deleteTelegramVault(userId: number): boolean {
   return w ? archiveWallet(userId, w.id) : true;
 }
 
-// telegram_orders (2026-11-17): limit / ladder / stop orders for vault trading.
+// telegram_orders: limit buys, take-profits (on-chain MintyOrder coins) and price alerts.
 // The watcher (src/telegram/order-watcher.ts) checks open orders against the
 // live Cauldron price and asks the signer to execute triggered ones.
 //   side buy:  amount = sats to spend.            Triggers when price <= trigger_price.

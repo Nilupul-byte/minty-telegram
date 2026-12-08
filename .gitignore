@@ -14,3 +14,7 @@ NOTES.md
 !.env.example
 !.env.signer.example
 .railway-mainnet/
+
+# Local AI-assistant notes and skills (not part of the project)
+CLAUDE.md
+.claude/

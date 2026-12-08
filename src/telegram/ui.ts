@@ -6,7 +6,7 @@
 //   Home ─ Buy / Sell / Positions / Orders / Wallets / Deposit / Withdraw / Settings
 //   Paste a token id (or name) anywhere ─> Token dashboard:
 //     info card (Pool Info / Token Info / wallet), auto-refresh 10 s
-//     🟢 one-tap buys · 🔴 one-tap sells · B/S slippage · wallet ⇄ · Orders · Alert · Limit/TP/SL
+//     🟢 one-tap buys · 🔴 one-tap sells · B/S slippage · wallet ⇄ · Orders · Alert · Limit/TP
 //     ⬅️ 🔄 🗑
 //   Wallets ─ list · details · ➕ New: ⚡ Default (convenience) or 🛠 Custom guardrails
 // Button colors use Bot API 9.4 `style` (success/danger/primary); older clients show plain buttons.

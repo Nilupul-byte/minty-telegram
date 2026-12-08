@@ -51,7 +51,7 @@ if (args.has('--info')) {
         { command: 'buy', description: 'Buy a token' },
         { command: 'sell', description: 'Sell a token' },
         { command: 'positions', description: 'Your tokens and their value' },
-        { command: 'orders', description: 'Limit / take-profit / stop orders' },
+        { command: 'orders', description: 'Limit buys and take-profits' },
         { command: 'wallets', description: 'Your Smart Wallets (+ new)' },
         { command: 'deposit', description: 'Deposit address' },
         { command: 'withdraw', description: 'Withdraw to your address' },

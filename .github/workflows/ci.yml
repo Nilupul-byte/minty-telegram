@@ -1,0 +1,30 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: minty-telegram
+      # The contracts and transaction builders come from minty-vault (vendored in
+      # src/vault/vendor). Checking it out next to this repo turns on the test
+      # that fails if the vendored copy drifts from it.
+      - uses: actions/checkout@v4
+        with:
+          repository: Nilupul-byte/minty-vault
+          ref: feat/vault-v0
+          path: minty-vault
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: minty-telegram/package-lock.json
+      - run: npm ci
+        working-directory: minty-telegram
+      - run: npm run typecheck
+        working-directory: minty-telegram
+      - run: npm test
+        working-directory: minty-telegram
