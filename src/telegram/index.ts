@@ -30,6 +30,7 @@ import type { UiDeps } from './ui.js';
 import { StatsService, holdingsVia } from '../stats/service.js';
 import { publicStats } from '../stats/compute.js';
 import { renderStatsPage } from '../stats/page.js';
+import { BASE_SECURITY_HEADERS, pageSecurityHeaders } from '../stats/headers.js';
 import { hasLogo, iconCategories } from '../stats/assets.js';
 
 export const TELEGRAM_WEBHOOK_PATH = '/telegram/webhook';
@@ -166,13 +167,14 @@ export async function handleStatsRequest(pathname: string, res: ServerResponse):
   const [s, dash] = stats ? await Promise.all([stats.get().catch(() => null), stats.dashboard().catch(() => null)]) : [null, null];
   const pub = s ? publicStats(s, tokenName, dash ?? undefined, { showRevenue: process.env.STATS_SHOW_REVENUE === 'true' }) : null;
   if (pathname === '/stats.json') {
-    res.writeHead(pub ? 200 : 503, { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=60', 'Access-Control-Allow-Origin': '*' });
+    res.writeHead(pub ? 200 : 503, { ...BASE_SECURITY_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=60', 'Access-Control-Allow-Origin': '*' });
     res.end(JSON.stringify(pub ?? { error: 'stats unavailable' }));
   } else {
     const height = market ? await market.provider.getBlockHeight().catch(() => null) : null;
     const b = await getBot().catch(() => null);
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=30' });
-    res.end(renderStatsPage(pub, { network: vaultConfig?.network ?? 'chipnet', botUsername: b?.username, blockHeight: height, icons: iconCategories, logo: hasLogo }));
+    const html = renderStatsPage(pub, { network: vaultConfig?.network ?? 'chipnet', botUsername: b?.username, blockHeight: height, icons: iconCategories, logo: hasLogo });
+    res.writeHead(200, { ...pageSecurityHeaders(html), 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=30' });
+    res.end(html);
   }
   return true;
 }

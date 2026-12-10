@@ -8,6 +8,7 @@
 import 'dotenv/config';
 import { createServer } from 'node:http';
 import { statsAsset } from './stats/assets.js';
+import { BASE_SECURITY_HEADERS } from './stats/headers.js';
 import { handleStatsRequest, handleTelegramWebhook, initTelegram, telegramEnabled, TELEGRAM_WEBHOOK_PATH } from './telegram/index.js';
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -29,7 +30,7 @@ const server = createServer((req, res) => {
   }
   if (req.method === 'GET' && pathname?.startsWith('/stats/')) {
     const img = statsAsset(pathname);
-    res.writeHead(img ? 200 : 404, img ? { 'Content-Type': 'image/webp', 'Cache-Control': 'public, max-age=604800' } : { 'Content-Type': 'text/plain' });
+    res.writeHead(img ? 200 : 404, { ...BASE_SECURITY_HEADERS, ...(img ? { 'Content-Type': 'image/webp', 'Cache-Control': 'public, max-age=604800' } : { 'Content-Type': 'text/plain' }) });
     res.end(img ?? 'not found');
     return;
   }

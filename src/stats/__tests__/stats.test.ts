@@ -6,6 +6,8 @@ import { Ledger, type LedgerEvent } from '../../signer/ledger.js';
 import { computeDashboard, computeStats, publicStats, shortWallet } from '../compute.js';
 import { StatsService } from '../service.js';
 import { renderStatsPage } from '../page.js';
+import { inlineScriptHashes, pageSecurityHeaders } from '../headers.js';
+import { createHash } from 'node:crypto';
 
 const T0 = 1_800_000_000_000, DAY = 86_400_000, HOUR = 3_600_000;
 const A = 'bchtest:pwalletA', B = 'bchtest:pwalletB', TOK = 'aa'.repeat(32), TOK2 = 'bb'.repeat(32);
@@ -113,6 +115,26 @@ describe('stats service + page', () => {
     expect(html).not.toContain(`/stats/t/${TOK2}.webp`); // falls back to initials
     expect(html).toContain('src="/stats/minty.webp"');
     expect(renderStatsPage(pub, { network: 'mainnet' })).not.toContain('/stats/minty.webp');
+  });
+
+  it('serves the page with a strict CSP that allows exactly its own inline script', () => {
+    const ev = [trade(T0, A, 'buy', TOK, 10n, 100_000n, -102_000n)];
+    const pub = publicStats(computeStats({ events: ev, now: T0 }), c => c.slice(0, 4), computeDashboard(ev, T0));
+    for (const html of [renderStatsPage(pub, { network: 'mainnet', logo: true }), renderStatsPage(null, { network: 'chipnet' })]) {
+      const h = pageSecurityHeaders(html);
+      const csp = h['Content-Security-Policy'];
+      expect(csp).toContain("default-src 'none'");
+      expect(csp).toContain("frame-ancestors 'none'");
+      expect(csp).not.toMatch(/script-src[^;]*unsafe-inline/);
+      // Every inline script on the page is allowed by its hash, and nothing else.
+      const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+      expect(inlineScriptHashes(html)).toHaveLength(scripts.length);
+      for (const body of scripts) expect(csp).toContain(`'sha256-${createHash('sha256').update(body).digest('base64')}'`);
+      expect(html).not.toMatch(/<script[^>]/); // no external or attributed scripts to allow
+      expect(h['X-Content-Type-Options']).toBe('nosniff');
+      expect(h['X-Frame-Options']).toBe('DENY');
+      expect(h['Referrer-Policy']).toBe('no-referrer');
+    }
   });
 });
 
